@@ -21,8 +21,10 @@ At the bottom of the panel, the gear opens **Settings** and the power button exi
 - **Match Windows mode** (on by default) - take both colors from the Windows mode: dark mode gives white text and a black panel, light mode gives black text and a white panel. Choosing a color by hand turns it off.
 - **Show in panel** - tick the shortcuts you want; unticked ones are hidden from the panel and the right-click menu
 - **Bluetooth Auto-Off** - automatically turn off Bluetooth when no devices are connected, after the time chosen in **Turn off after** (10 minutes to 2 hours, 30 minutes by default). See [Bluetooth Auto-Off](#bluetooth-auto-off).
-- **Run setup again** - open the setup window to change the display, the scales or the programs TFR starts
+- **Run setup again** - open the setup window to add or remove features, or change the display, the scales or the programs TFR starts
 - **Uninstall TFR** - see [Uninstall](#uninstall)
+
+The settings offer only the features chosen in setup. Features left out in setup are not in the panel, the menu or the settings at all; to add one, use **Run setup again**.
 
 **Right click** the icon for the same shortcuts as a plain menu, plus **Open WMC** to open WinMemoryCleaner itself (when **Optimize memory** is shown). Hover over the icon to see `RAM Usage: NN%`.
 
@@ -32,17 +34,17 @@ The project runs on **Windows only**.
 
 ## Install
 
-1. Download `TFR.exe` from the latest [Release](https://github.com/Raz-Dahan/TFR-Public/releases/latest).
+1. Download `TFR-Wizard.exe` from the latest [Release](https://github.com/Raz-Dahan/TFR-Public/releases/latest).
 2. Open it. TFR is not signed, so Windows may show **Windows protected your PC**. Click **More info**, then **Run anyway**.
 3. The setup window asks:
-   - which shortcuts to show in the panel (GlideX is offered only on ASUS computers, or when it is installed)
+   - which features TFR includes (GlideX is offered only on ASUS computers, or when it is installed). Only these are in its panel, menu and settings.
    - for **Display scale**: which display, and the two scales to switch between (only the scales Windows offers for that display)
    - for **Optimize memory**: the WinMemoryCleaner on this computer, or download the latest version from its GitHub page (checked against the release after the download)
    - for **uTorrent**: the uTorrent it found, or a link to its download page and a button to choose `uTorrent.exe`. Its installer offers extra programs to decline, so setup leaves installing it to you.
    - whether to turn on **Bluetooth Auto-Off** (only when the computer has Bluetooth)
-4. Click **Install**. Setup copies TFR into the Startup folder (`shell:startup`), so it starts with Windows, and starts it.
+4. Click **Install**. Setup copies itself into the Startup folder (`shell:startup`) as `TFR.exe`, so TFR starts with Windows, and starts it.
 
-The downloaded `TFR.exe` is not needed afterwards and can be deleted.
+The downloaded `TFR-Wizard.exe` is not needed afterwards and can be deleted.
 
 > Windows may hide a new tray icon behind the `^` next to the clock. To keep TFR's number in sight, drag it from there to the taskbar, or turn TFR on in Windows Settings > Personalization > Taskbar > **Other system tray icons**.
 
@@ -50,15 +52,15 @@ Once started, TFR keeps running in the background until you choose **Exit** from
 
 ### Update
 
-Download the new `TFR.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces it and starts the new one. **Change settings** goes through the setup pages first.
+Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces it and starts the new one. **Change settings** goes through the setup pages first.
 
 ### Change your choices
 
-In the panel, open **Settings** and click **Run setup again**. Saving restarts TFR with the new choices.
+In the panel, open **Settings** and click **Run setup again**. Saving restarts TFR with the new choices. A feature you add is shown in the panel and the menu right away (and Bluetooth Auto-Off is turned on); the features that were already included keep what you chose in **Show in panel**.
 
 ### Uninstall
 
-In the panel, open **Settings** and click **Uninstall TFR** (or run `TFR.exe --uninstall`). It removes:
+In the panel, open **Settings** and click **Uninstall TFR** (or run `TFR-Wizard.exe --uninstall`). It removes:
 
 - TFR from the Startup folder
 - its settings and log (`%APPDATA%\TFR`)
@@ -109,7 +111,7 @@ Settings are stored in:
 %APPDATA%\TFR\config.json
 ```
 
-Setup writes the file. The colors, the shown shortcuts and Bluetooth Auto-Off are changed in the panel's **Settings**; the display, the scales and the program paths in **Run setup again**. To edit another value, press `Win + R`, type `%APPDATA%\TFR` and press Enter, edit the file in any text editor, then restart TFR.
+Setup writes the file. The colors, the shown shortcuts and Bluetooth Auto-Off are changed in the panel's **Settings**; the included features, the display, the scales and the program paths in **Run setup again**. To edit another value, press `Win + R`, type `%APPDATA%\TFR` and press Enter, edit the file in any text editor, then restart TFR.
 
 ```json
 {
@@ -119,6 +121,7 @@ Setup writes the file. The colors, the shown shortcuts and Bluetooth Auto-Off ar
     "follow_system": true,
     "text_color": "white",
     "panel_color": "black",
+    "included": ["display_scale", "optimize_memory", "glidex", "bluetooth_auto_off"],
     "features": {
         "text_color": false,
         "display_scale": true,
@@ -141,6 +144,7 @@ Setup writes the file. The colors, the shown shortcuts and Bluetooth Auto-Off ar
 | `follow_system` | Take the colors from the Windows mode (overrides the two below) | `true` |
 | `text_color` | Number in the tray icon: `"white"` or `"black"` | `"white"` |
 | `panel_color` | The panel: `"black"` or `"white"` | `"black"` |
+| `included` | What setup included: feature names and `bluetooth_auto_off`. Only these are in the panel, the menu and the settings; the rest stay off. In a settings file without it (from an older version), what that file shows counts as included | set by setup |
 | `features` | Which shortcuts are shown in the panel and the right-click menu | all `true` except `text_color` and `utorrent` |
 | `bluetooth_auto_off` | Turn Bluetooth off when no device is connected | `true` |
 | `bluetooth_idle_timeout` | Minutes with nothing connected before that: `10`, `20`, `30`, `40`, `50`, `60`, `90` or `120` | `30` |
@@ -240,10 +244,10 @@ The script:
 
 - creates a separate virtual environment in `%USERPROFILE%\.tfr-build` (outside the project, so OneDrive does not sync it)
 - installs the packages from `requirements-build.txt` there, only when it or `requirements.txt` changed
-- closes `dist\TFR.exe` if it is open (the installed TFR in the Startup folder is not touched)
-- builds a single `dist\TFR.exe` (about 12 MB)
+- closes `dist\TFR-Wizard.exe` if it is open (the installed TFR in the Startup folder is not touched)
+- builds a single `dist\TFR-Wizard.exe` (about 12 MB)
 
-Open `dist\TFR.exe` to install it or update the installed TFR. A `TFR.exe` outside the Startup folder always opens setup; the one in the Startup folder runs TFR. Either one takes `--setup` or `--uninstall`.
+Open `dist\TFR-Wizard.exe` to install it or update the installed TFR. It is the same program as the installed TFR: outside the Startup folder it always opens setup, and setup copies it there as `TFR.exe`, which runs TFR. Either one takes `--setup` or `--uninstall`.
 
 What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not use (such as OpenSSL and Tcl's time zone files) are left out, which keeps the file small and makes it start faster. Setup downloads through Windows' own `curl.exe`. The version in the file's Properties comes from `__version__` in `TFR.py`.
 
@@ -264,7 +268,7 @@ What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not us
 | `requirements.txt` | Pinned Python packages |
 | `requirements-build.txt` | Packages for building (adds PyInstaller) |
 | `setup.ps1` | Installs the Python packages, for running from source |
-| `build.ps1` | Builds `dist\TFR.exe` |
+| `build.ps1` | Builds `dist\TFR-Wizard.exe` |
 | `TFR.spec` | Build settings: what goes into the `.exe`, icon and version details |
 | `logo.ico` | Icon of the `.exe` file and the setup window |
 

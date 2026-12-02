@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 #
-# PyInstaller build settings for TFR.exe. Run it through build.ps1.
+# PyInstaller build settings for TFR-Wizard.exe. Run it through build.ps1.
+# It is the release download: opened, it sets TFR up, and setup copies it into
+# the Startup folder as TFR.exe, where the same file runs as the tray app.
 # Everything about what goes into the .exe is decided here.
 
 import re
@@ -68,7 +70,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name="TFR",
+    name="TFR-Wizard",
     icon=str(PROJECT / "logo.ico"),
     console=False,
     upx=False,  # UPX-packed files are often flagged by antivirus software
@@ -84,7 +86,7 @@ exe = EXE(
                 StringStruct("FileVersion", VERSION),
                 StringStruct("InternalName", "TFR"),
                 StringStruct("LegalCopyright", "MIT License"),
-                StringStruct("OriginalFilename", "TFR.exe"),
+                StringStruct("OriginalFilename", "TFR-Wizard.exe"),
                 StringStruct("ProductName", "TFR"),
                 StringStruct("ProductVersion", VERSION),
             ])]),

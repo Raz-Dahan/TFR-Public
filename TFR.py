@@ -5,8 +5,8 @@ opens a small panel (flyout.py) with a few shortcuts; a right click opens the
 same shortcuts as a plain menu. In the background it can turn Bluetooth off
 when nothing is connected (bluetooth.py).
 
-TFR.exe started from outside the Startup folder opens setup instead
-(wizard.py), which installs it there.
+Started from anywhere but the Startup folder (TFR-Wizard.exe, as downloaded),
+it opens setup instead (wizard.py), which installs it there as TFR.exe.
 """
 
 import copy
@@ -58,6 +58,8 @@ LOG_PATH = DATA_DIR / "TFR.log"
 # Features that can be shown or hidden in the flyout and the right-click menu
 FEATURES = ("text_color", "display_scale", "optimize_memory", "glidex", "utorrent")
 HIDDEN_BY_DEFAULT = ("text_color", "utorrent")  # Ticked in the settings when wanted
+# What setup can include. The rest is left out of the flyout's settings as well.
+SETUP_CHOICES = FEATURES + ("bluetooth_auto_off",)
 
 DEFAULT_CONFIG = {
     "refresh_interval_seconds": 0.5,
@@ -66,6 +68,8 @@ DEFAULT_CONFIG = {
     "follow_system": True,      # Colors from the Windows mode (dark: white text, black panel)
     "text_color": "white",      # Otherwise: number in the tray icon, "white" or "black"
     "panel_color": "black",     #   and the flyout, "black" or "white"
+    # SETUP_CHOICES that setup included. None (no config.json yet): all
+    "included": None,
     "features": {feature: feature not in HIDDEN_BY_DEFAULT for feature in FEATURES},
     "bluetooth_auto_off": True,     # Turn Bluetooth off when nothing is connected
     "bluetooth_idle_timeout": 30,   #   for this many minutes (bluetooth.TIMEOUT_OPTIONS)
@@ -106,6 +110,11 @@ CONFIG_CHECKS = {
     "follow_system": lambda v: isinstance(v, bool),
     "text_color": lambda v: v in ("white", "black"),
     "panel_color": lambda v: v in ("white", "black"),
+    "included": lambda v: v is None or (
+        isinstance(v, list)
+        and all(choice in SETUP_CHOICES for choice in v)
+        and len(set(v)) == len(v)
+    ),
     "features": lambda v: (
         isinstance(v, dict)
         and all(key in FEATURES and isinstance(shown, bool) for key, shown in v.items())
@@ -163,6 +172,21 @@ def load_config(path, create=True):
 
     # Features missing from the file are shown
     config["features"] = {**DEFAULT_CONFIG["features"], **config["features"]}
+
+    # Settings from before "included" existed: what they show counts as included
+    # (saved with the next change)
+    if config["included"] is None:
+        config["included"] = [feature for feature in FEATURES if config["features"][feature]]
+        if config["bluetooth_auto_off"]:
+            config["included"].append("bluetooth_auto_off")
+
+    # What setup left out stays off: its program may not be on this computer
+    included = config["included"]
+    for feature in FEATURES:
+        if feature not in included:
+            config["features"][feature] = False
+    if "bluetooth_auto_off" not in included:
+        config["bluetooth_auto_off"] = False
     return config
 
 

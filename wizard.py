@@ -1,8 +1,9 @@
 """TFR's setup window: install, change the choices, update or uninstall.
 
-TFR.exe opens it instead of the tray icon when started from outside the
-Startup folder (a fresh download, or a newer version), with --setup (Settings
-> Run setup again) or with --uninstall (Settings > Uninstall TFR). It looks
+TFR opens it instead of the tray icon when started from outside the Startup
+folder (TFR-Wizard.exe as downloaded, or a newer version), with --setup
+(Settings > Run setup again) or with --uninstall (Settings > Uninstall TFR).
+Setup decides what TFR includes; the panel's settings only show or hide that. It looks
 like the flyout: colors from the Windows mode, sharp at any display scale.
 
 The pages lead to a list of steps (download, save, copy, start...). The steps
@@ -14,6 +15,7 @@ import copy
 import ctypes
 import logging
 import os
+import sys
 import threading
 import tkinter as tk
 import tkinter.filedialog as filedialog
@@ -292,7 +294,13 @@ class Wizard:
         self.wmc_download = self.wmc_path is None
         self.utorrent_path = installer.find_utorrent(config["utorrent_path"])
 
-        self.features = dict(config["features"])
+        # Ticked: what setup included before (first install: the defaults)
+        if config["included"] is None:
+            self.features = dict(config["features"])
+            self.auto_off = config["bluetooth_auto_off"]
+        else:
+            self.features = {key: key in config["included"] for key, _, _ in FEATURE_ROWS}
+            self.auto_off = "bluetooth_auto_off" in config["included"]
         if not self.has_config:  # First install: offer what this computer has
             self.features["glidex"] = self.glidex
             self.features["utorrent"] = self.utorrent_path is not None
@@ -300,7 +308,6 @@ class Wizard:
             self.features["glidex"] = False  # Its row is not shown, so it could not be unticked
         if not self.displays:
             self.features["display_scale"] = False
-        self.auto_off = config["bluetooth_auto_off"]
 
         chosen = self._display_by_path(config["display"])
         self.display = chosen.path if chosen else ""
@@ -383,9 +390,9 @@ class Wizard:
                      ("Change settings", self._next))
 
     def _draw_features(self):
-        y = self._header("Choose what TFR shows",
-                         "These are the shortcuts in TFR's panel. You can change "
-                         "them later in its settings.",
+        y = self._header("Choose TFR's features",
+                         "Only these will be in TFR's panel and settings. To add "
+                         "more later, run setup again from its settings.",
                          self._step_caption())
 
         for key, label, description in FEATURE_ROWS:
@@ -561,7 +568,8 @@ class Wizard:
                     "click it to open the panel.\n\nDon't see it? Click ^ next to the clock "
                     "and drag TFR to the taskbar.")
             if installer.is_frozen() and not self.installed_copy:
-                text += "\n\nThe TFR.exe you downloaded is no longer needed and can be deleted."
+                text += (f"\n\nThe {Path(sys.executable).name} you downloaded is no longer "
+                         "needed and can be deleted.")
             self._header("TFR is ready", text)
         self._footer(("Close", self._close))
 
@@ -640,44 +648,61 @@ class Wizard:
         return "update" if installer.INSTALLED_EXE.exists() else "install"
 
     def _final_config(self):
-        """config.json as chosen in setup."""
+        """config.json as chosen in setup.
+
+        "included" is what setup ticked: only that is in the panel, the menu
+        and the panel's settings. Something newly included is shown (and
+        Auto-Off turned on); what was included before keeps its state from
+        the panel's settings.
+        """
         config = copy.deepcopy(self.config)
-        features = config["features"] = dict(self.features)
+        chosen = dict(self.features)
 
         display = self._display_by_path(self.display)
-        if features.get("display_scale") and display and len(self.scales) == 2:
+        if chosen.get("display_scale") and display and len(self.scales) == 2:
             config["display"] = display.path
             config["display_scales"] = list(self.scales)
         else:
-            features["display_scale"] = False
+            chosen["display_scale"] = False
 
-        if features.get("optimize_memory") and self.wmc_path and not self.wmc_download:
+        if chosen.get("optimize_memory") and self.wmc_path and not self.wmc_download:
             config["wmc_path"] = self.wmc_path
 
         if self.utorrent_path:
             config["utorrent_path"] = self.utorrent_path
         else:
-            features["utorrent"] = False
+            chosen["utorrent"] = False
 
-        config["bluetooth_auto_off"] = self.auto_off and self.bluetooth is not False
+        included = [key for key, _, _ in FEATURE_ROWS if chosen.get(key)]
+        if self.auto_off and self.bluetooth is not False:
+            included.append("bluetooth_auto_off")
+        before = set(self.config["included"] or ())  # None: settings from before setup
+
+        def on(key, now):
+            return key in included and (key not in before or now)
+
+        config["included"] = included
+        config["features"] = {key: on(key, self.config["features"].get(key, True))
+                              for key, _, _ in FEATURE_ROWS}
+        config["bluetooth_auto_off"] = on("bluetooth_auto_off", self.config["bluetooth_auto_off"])
         return config
 
     def _summary(self):
-        features = self._final_config()["features"]
-        labels = [label for key, label, _ in FEATURE_ROWS if features.get(key)]
-        lines = [f"Show: {', '.join(labels)}" if labels else "Show no shortcuts, only RAM usage"]
+        included = self._final_config()["included"]
+        labels = [label for key, label, _ in FEATURE_ROWS if key in included]
+        lines = [f"Include: {', '.join(labels)}" if labels else "No shortcuts, only RAM usage"]
 
-        if features.get("display_scale"):
+        if "display_scale" in included:
             display = self._display_by_path(self.display)
             lines.append(f"Switch {display.name} between {self.scales[0]}% and {self.scales[1]}%")
-        if features.get("optimize_memory"):
+        if "optimize_memory" in included:
             if self.wmc_download:
                 lines.append("Download WinMemoryCleaner")
             else:
                 lines.append(f"Use {self._fit(self.wmc_path, 'body', self._px(330))}")
         if self.features.get("utorrent") and not self.utorrent_path:
             lines.append("Leave out uTorrent (not found)")
-        if self.auto_off and self.bluetooth is not False:
+        if "bluetooth_auto_off" in included:
             minutes = self.config["bluetooth_idle_timeout"]
             lines.append(f"Turn Bluetooth off after {duration_label(minutes)} with nothing connected")
         if self._setup_kind() != "save":

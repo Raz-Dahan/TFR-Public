@@ -1,12 +1,13 @@
 """Install, update and remove TFR, and what setup finds out about this computer.
 
-TFR installs itself. TFR.exe started from anywhere but the Startup folder (a
-fresh download, say) opens setup (wizard.py), which copies the .exe into the
-Startup folder, so Windows starts it at every sign-in, and starts it from
-there. Starting a newer TFR.exe the same way updates it.
+TFR installs itself. Started from anywhere but the Startup folder (as
+TFR-Wizard.exe, the release download), it opens setup (wizard.py), which
+copies the .exe into the Startup folder as TFR.exe, so Windows starts it at
+every sign-in, and starts it from there. Opening a newer TFR-Wizard.exe the
+same way updates it.
 
 Nothing here needs admin rights. Downloads go through curl.exe, which comes
-with Windows 10 and 11 (TFR.exe is built without Python's SSL module).
+with Windows 10 and 11 (TFR is built without Python's SSL module).
 """
 
 import ctypes
@@ -58,7 +59,8 @@ CURL = _folder("SystemRoot") / r"System32\curl.exe"
 INSTANCE_MUTEX = "Local\\TFR-Tools-for-Raz"   # Held while TFR runs (one TFR at a time)
 EXIT_EVENT = "Local\\TFR-Exit"                 # Setup sets it to close the running TFR
 SETUP_MUTEX = "Local\\TFR-Setup"               # One setup window at a time
-PROCESS_NAME = "tfr.exe"                       # Ended if it ignores EXIT_EVENT (older TFRs)
+PROCESS_NAME = "tfr.exe"                       # Ended if it ignores EXIT_EVENT (older TFRs).
+                                               # Not TFR-Wizard.exe: setup itself
 
 GLIDEX_PACKAGE = "B9ECED6F.Glidex_qmba6cd70vzyy"
 GLIDEX_STORE = f"ms-windows-store://pdp/?PFN={GLIDEX_PACKAGE}"
@@ -401,7 +403,7 @@ def _download_wmc(dest):
 # =========================
 
 def copy_to_startup(source=None):
-    """Put this TFR.exe in the Startup folder (replacing an older one)."""
+    """Put this .exe in the Startup folder as TFR.exe (replacing an older one)."""
     source = Path(source or sys.executable)
     STARTUP_DIR.mkdir(parents=True, exist_ok=True)
     LOCAL_DIR.mkdir(parents=True, exist_ok=True)

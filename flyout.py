@@ -343,7 +343,9 @@ class Flyout:
         and "panel_color" ("black" or "white"), "follow_system" (match the
         Windows mode), "features" ({key: shown}), "bluetooth_auto_off" (on or
         off) and "bluetooth_idle_timeout" (minutes, one of
-        bluetooth.TIMEOUT_OPTIONS).
+        bluetooth.TIMEOUT_OPTIONS). get_setting("included") is what setup
+        included (feature keys and "bluetooth_auto_off"), or None for all; the
+        settings offer only those.
         on_exit() quits TFR. on_setup() and on_uninstall() open the setup
         window; without them, the settings leave those rows out.
         """
@@ -615,12 +617,19 @@ class Flyout:
         y = self._draw_switch_row(y, width, "Match Windows mode",
                                   self.get_setting("follow_system"), self._toggle_follow_system)
 
-        y = self._draw_divider(y, width)
+        # Only what setup included (the rest may not work on this computer)
+        included = self.get_setting("included")
+
+        def offered(key):
+            return included is None or key in included
 
         # ----- Which features to show -----
-        canvas.create_text(side, y + px(self.CAPTION_ROW) // 2, anchor="w",
-                           text="Show in panel", font=fonts["small"], fill=theme.secondary)
-        y += px(self.CAPTION_ROW)
+        feature_rows = [row for row in self.rows if row.key is not None and offered(row.key)]
+        if feature_rows:
+            y = self._draw_divider(y, width)
+            canvas.create_text(side, y + px(self.CAPTION_ROW) // 2, anchor="w",
+                               text="Show in panel", font=fonts["small"], fill=theme.secondary)
+            y += px(self.CAPTION_ROW)
 
         features = self.get_setting("features")
         box_size = px(self.CHECKBOX)
@@ -629,10 +638,7 @@ class Flyout:
         empty_box = self._photo(rounded_rect_image(
             box_size, box_size, px(4), None, None, theme.secondary, max(1, px(1))))
 
-        for row in self.rows:
-            if row.key is None:
-                continue
-
+        for row in feature_rows:
             top, bottom = y, y + px(self.ROW)
             middle = (top + bottom) // 2
             checked = features.get(row.key, True)
@@ -653,11 +659,12 @@ class Flyout:
             y = bottom
 
         # ----- Bluetooth Auto-Off -----
-        y = self._draw_divider(y, width)
-        auto_off = self.get_setting("bluetooth_auto_off")
-        y = self._draw_switch_row(y, width, "Bluetooth Auto-Off", auto_off,
-                                  self._toggle_bluetooth_auto_off)
-        y = self._draw_timeout(y, width, auto_off)
+        if offered("bluetooth_auto_off"):
+            y = self._draw_divider(y, width)
+            auto_off = self.get_setting("bluetooth_auto_off")
+            y = self._draw_switch_row(y, width, "Bluetooth Auto-Off", auto_off,
+                                      self._toggle_bluetooth_auto_off)
+            y = self._draw_timeout(y, width, auto_off)
 
         # ----- Setup -----
         actions = [(label, action) for label, action in (

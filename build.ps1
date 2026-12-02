@@ -1,4 +1,4 @@
-# Builds dist\TFR.exe from TFR.spec (which decides what goes into the .exe).
+# Builds dist\TFR-Wizard.exe from TFR.spec (which decides what goes into the .exe).
 #
 # The build runs in its own virtual environment, so only the packages TFR needs
 # end up inside the .exe. The environment and PyInstaller's work files go to
@@ -12,7 +12,7 @@ $buildRoot  = Join-Path $env:USERPROFILE ".tfr-build"
 $venvDir    = Join-Path $buildRoot "venv"
 $python     = Join-Path $venvDir "Scripts\python.exe"
 $stampFile  = Join-Path $venvDir "tfr-requirements.sha256"
-$exePath    = Join-Path $projectDir "dist\TFR.exe"
+$exePath    = Join-Path $projectDir "dist\TFR-Wizard.exe"
 $requirementFiles = @(
     (Join-Path $projectDir "requirements.txt"),
     (Join-Path $projectDir "requirements-build.txt")
@@ -44,10 +44,10 @@ if ($requirementsHash -ne $installedHash) {
     Write-Host "Packages up to date"
 }
 
-# ----- 3. Close dist\TFR.exe if it is open (Windows locks a running .exe) -----
-# Outside the Startup folder TFR.exe opens setup, so this is a setup window.
+# ----- 3. Close dist\TFR-Wizard.exe if it is open (Windows locks a running .exe) -----
+# Outside the Startup folder it opens setup, so this is a setup window.
 # The installed TFR (in the Startup folder) is not touched.
-$running = @(Get-CimInstance Win32_Process -Filter "Name='TFR.exe'" |
+$running = @(Get-CimInstance Win32_Process -Filter "Name='TFR-Wizard.exe'" |
     Where-Object { $_.ExecutablePath -eq $exePath })
 
 if ($running) {
