@@ -27,7 +27,9 @@ import psutil
 log = logging.getLogger("TFR")
 
 
-WMC_PATH = r"C:\Users\razda\WinMemoryCleaner.exe"
+# Where WinMemoryCleaner.exe is unless setup found or downloaded it elsewhere
+# (config.json "wmc_path"). WinMemoryCleaner is not part of TFR.
+DEFAULT_PATH = r"%USERPROFILE%\WinMemoryCleaner.exe"
 TASK_NAME = r"\TFR\WinMemoryCleaner optimize"
 
 # WinMemoryCleaner's memory areas and their bit values (Enums.Memory.Areas in
@@ -146,12 +148,12 @@ def installed_action():
             unescape(args.group(1)) if args else "")
 
 
-def install_task(args):
+def install_task(path, args):
     """Register (or replace) the task. Shows one UAC prompt."""
     fd, xml_path = tempfile.mkstemp(prefix="tfr-task-", suffix=".xml")
     try:
         with os.fdopen(fd, "w", encoding="utf-16") as f:
-            f.write(task_xml(WMC_PATH, args))
+            f.write(task_xml(path, args))
 
         exit_code = _run_elevated(
             "schtasks.exe", f'/Create /TN "{TASK_NAME}" /XML "{xml_path}" /F')
@@ -162,6 +164,15 @@ def install_task(args):
         raise WmcError("Could not set up the WinMemoryCleaner task",
                        f"schtasks /Create exit code {exit_code}")
     log.info("WinMemoryCleaner task set up: %s", args)
+
+
+def remove_task():
+    """Delete the task (when uninstalling). Shows one UAC prompt."""
+    exit_code = _run_elevated("schtasks.exe", f'/Delete /TN "{TASK_NAME}" /F')
+    if exit_code != 0:
+        raise WmcError("Could not remove the WinMemoryCleaner task",
+                       f"schtasks /Delete exit code {exit_code}")
+    log.info("WinMemoryCleaner task removed")
 
 
 # =========================
@@ -263,19 +274,20 @@ class Result:
     freed_gb: float
 
 
-def optimize():
+def optimize(path):
     """Optimize memory like WinMemoryCleaner's Optimize button.
 
-    Returns a Result. Raises SetupCancelled if the one-time UAC prompt was
-    declined, or WmcError if something failed.
+    path: WinMemoryCleaner.exe. Returns a Result. Raises SetupCancelled if the
+    one-time UAC prompt was declined, or WmcError if something failed.
     """
-    if not os.path.exists(WMC_PATH):
-        raise WmcError("WinMemoryCleaner was not found", WMC_PATH)
+    if not os.path.exists(path):
+        raise WmcError("WinMemoryCleaner was not found. Run TFR's setup again to find or download it.",
+                       path)
 
     args = arguments(selected_areas())
-    if installed_action() != (WMC_PATH, args):
+    if installed_action() != (path, args):
         log.info("Setting up the WinMemoryCleaner task (one UAC prompt)")
-        install_task(args)
+        install_task(path, args)
 
     before = psutil.virtual_memory()
     existing = _wmc_pids()

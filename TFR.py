@@ -4,19 +4,19 @@ A small Windows tray utility: shows RAM usage inside the tray icon. A left click
 opens a small panel (flyout.py) with a few shortcuts; a right click opens the
 same shortcuts as a plain menu. In the background it can turn Bluetooth off
 when nothing is connected (bluetooth.py).
+
+TFR.exe started from outside the Startup folder opens setup instead
+(wizard.py), which installs it there.
 """
 
 import copy
-import ctypes
 import functools
 import json
 import logging
 import os
-import subprocess
 import sys
 import threading
 import tkinter as tk
-from ctypes import wintypes
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -26,7 +26,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 import app_identity
 import bluetooth
+import display_scale
 import flyout
+import installer
+import wizard
 import wmc
 from flyout import Row
 
@@ -56,18 +59,19 @@ LOG_PATH = DATA_DIR / "TFR.log"
 FEATURES = ("text_color", "display_scale", "optimize_memory", "glidex", "utorrent")
 HIDDEN_BY_DEFAULT = ("text_color", "utorrent")  # Ticked in the settings when wanted
 
-UTORRENT_PATH = r"%APPDATA%\uTorrent\uTorrent.exe"
-
 DEFAULT_CONFIG = {
     "refresh_interval_seconds": 0.5,
-    "display_id": 1,
-    "display_scales": [175, 225],
+    "display": "",                  # Display Scale changes this display (setup picks it; "" = main)
+    "display_scales": [175, 225],   #   switching between these two scales
     "follow_system": True,      # Colors from the Windows mode (dark: white text, black panel)
     "text_color": "white",      # Otherwise: number in the tray icon, "white" or "black"
     "panel_color": "black",     #   and the flyout, "black" or "white"
     "features": {feature: feature not in HIDDEN_BY_DEFAULT for feature in FEATURES},
     "bluetooth_auto_off": True,     # Turn Bluetooth off when nothing is connected
     "bluetooth_idle_timeout": 30,   #   for this many minutes (bluetooth.TIMEOUT_OPTIONS)
+    # Programs the shortcuts start (setup finds them; %VARIABLES% are allowed)
+    "wmc_path": wmc.DEFAULT_PATH,
+    "utorrent_path": r"%APPDATA%\uTorrent\uTorrent.exe",
 }
 
 # TFR's identity in Windows. With the Start menu shortcut APP_NAME.lnk, Windows
@@ -76,7 +80,6 @@ DEFAULT_CONFIG = {
 APP_ID = "RazDahan.TFR"
 APP_NAME = "TFR"
 
-ERROR_ALREADY_EXISTS = 183
 ERROR_CANCELLED = 1223  # The user clicked "No" on the UAC prompt
 
 
@@ -94,11 +97,11 @@ def _is_number(value):
 
 CONFIG_CHECKS = {
     "refresh_interval_seconds": lambda v: _is_number(v) and 0.1 <= v <= 60,
-    "display_id": lambda v: _is_int(v) and v >= 1,
+    "display": lambda v: isinstance(v, str),
     "display_scales": lambda v: (
         isinstance(v, list)
         and len(v) == 2
-        and all(_is_int(scale) and 100 <= scale <= 500 for scale in v)
+        and all(_is_int(scale) and scale in display_scale.SCALES for scale in v)
     ),
     "follow_system": lambda v: isinstance(v, bool),
     "text_color": lambda v: v in ("white", "black"),
@@ -109,25 +112,31 @@ CONFIG_CHECKS = {
     ),
     "bluetooth_auto_off": lambda v: isinstance(v, bool),
     "bluetooth_idle_timeout": lambda v: _is_int(v) and v in bluetooth.TIMEOUT_OPTIONS,
+    "wmc_path": lambda v: isinstance(v, str) and v != "",
+    "utorrent_path": lambda v: isinstance(v, str) and v != "",
 }
+
+# Keys of older versions, dropped without a warning
+OLD_CONFIG_KEYS = ("display_id",)   # Replaced by "display", which setup picks
 
 _config_lock = threading.Lock()
 
 
-def load_config(path):
+def load_config(path, create=True):
     """Read config.json, falling back to defaults for anything missing or invalid.
 
-    If the file does not exist yet, it is created with the default values.
+    If the file does not exist yet, it is created with the default values
+    (unless create is False).
     """
     config = copy.deepcopy(DEFAULT_CONFIG)
 
     if not path.exists():
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(DEFAULT_CONFIG, indent=4) + "\n", encoding="utf-8")
-            log.info("Created default config: %s", path)
-        except OSError as e:
-            log.warning("Could not create %s: %s", path, e)
+        if create:
+            try:
+                write_config(DEFAULT_CONFIG, path)
+                log.info("Created default config: %s", path)
+            except OSError as e:
+                log.warning("Could not create %s: %s", path, e)
         return config
 
     try:
@@ -144,7 +153,8 @@ def load_config(path):
     for key, value in data.items():
         check = CONFIG_CHECKS.get(key)
         if check is None:
-            log.warning("Unknown config key ignored: %s", key)
+            if key not in OLD_CONFIG_KEYS:
+                log.warning("Unknown config key ignored: %s", key)
         elif check(value):
             config[key] = value
         else:
@@ -156,14 +166,19 @@ def load_config(path):
     return config
 
 
+def write_config(config, path):
+    """Write the settings to config.json. Raises OSError."""
+    with _config_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+
+
 def save_config(config, path):
     """Write the settings to config.json (after a change in the flyout's settings)."""
-    with _config_lock:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
-        except OSError as e:
-            log.error("Could not save %s: %s", path, e)
+    try:
+        write_config(config, path)
+    except OSError as e:
+        log.error("Could not save %s: %s", path, e)
 
 
 # =========================
@@ -228,20 +243,9 @@ def set_app_identity():
 # Single instance
 # =========================
 
-_instance_mutex = None  # Kept open for the whole run; Windows frees it on exit
-
-
 def is_already_running():
     """Return True if another TFR is already running in this Windows session."""
-    global _instance_mutex
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.restype = wintypes.HANDLE
-    kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
-
-    ctypes.set_last_error(0)
-    _instance_mutex = kernel32.CreateMutexW(None, False, "Local\\TFR-Tools-for-Raz")
-    return ctypes.get_last_error() == ERROR_ALREADY_EXISTS
+    return not installer.claim(installer.INSTANCE_MUTEX)
 
 
 # =========================
@@ -361,7 +365,8 @@ class TrayApp:
                              visible=shown("display_scale")),
             pystray.MenuItem("Optimize Memory", self.optimize_memory,
                              visible=shown("optimize_memory")),
-            pystray.MenuItem("Open WMC", self.open_win_memory_cleaner),
+            pystray.MenuItem("Open WMC", self.open_win_memory_cleaner,
+                             visible=shown("optimize_memory")),
             pystray.MenuItem("Open GlideX", self.open_glidex, visible=shown("glidex")),
             pystray.MenuItem("Open uTorrent", self.open_utorrent, visible=shown("utorrent")),
             pystray.MenuItem("Exit", self.exit_program)
@@ -373,8 +378,7 @@ class TrayApp:
                 value=lambda: "White" if self.text_color == WHITE else "Black",
                 key="text_color"),
             Row(chr(0xE7F4), "Display scale", lambda: self.toggle_display_scale(None, None),
-                value=lambda: f"{flyout.display_scale_percent()}%",
-                key="display_scale"),
+                value=self._display_scale_text, key="display_scale"),
             Row(chr(0xEA99), "Optimize memory", lambda: self.optimize_memory(None, None),
                 key="optimize_memory"),
             Row(chr(0xEBC6), "GlideX", lambda: self.open_glidex(None, None),
@@ -425,11 +429,15 @@ class TrayApp:
         self.root.withdraw()  # Only the flyout is ever shown
         self.flyout = flyout.Flyout(
             self.root, self._flyout_rows(), read_memory,
-            self.get_setting, self.set_setting, self.quit)
+            self.get_setting, self.set_setting, self.quit,
+            on_setup=lambda: installer.start_tfr("--setup"),
+            on_uninstall=lambda: installer.start_tfr("--uninstall"))
 
         # Started from inside the UI loop, which Windows' replies are handed to
         self.bluetooth = bluetooth.AutoOff(self.root, self.call_in_ui)
         self.root.after(0, self._apply_bluetooth_settings)
+
+        installer.listen_for_exit(self.quit)  # Setup closes TFR to update or uninstall it
 
         tray_thread = threading.Thread(target=self._run_tray, name="tray", daemon=True)
         tray_thread.start()
@@ -575,64 +583,18 @@ class TrayApp:
             self._scale_lock.release()
 
     def _change_display_scale(self):
-        display_id = self.config["display_id"]
-        first_scale, second_scale = self.config["display_scales"]
-
-        # These are validated integers (see CONFIG_CHECKS), so putting them into
-        # the script is safe. From any scale other than the second, go to the first.
-        ps_command = f"""
-$ErrorActionPreference = 'Stop'
-Import-Module DisplayConfig
-
-$current = (Get-DisplayScale -DisplayId {display_id}).CurrentScale
-$target = if ($current -eq {first_scale}) {{ {second_scale} }} else {{ {first_scale} }}
-
-Set-DisplayScale -DisplayId {display_id} -Scale $target
-Write-Output "$current% -> $target%"
-"""
-
-        startupinfo = subprocess.STARTUPINFO()
-        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        startupinfo.wShowWindow = 0  # SW_HIDE
-
         try:
-            result = subprocess.run(
-                [
-                    "powershell.exe",
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    ps_command
-                ],
-                startupinfo=startupinfo,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                stdin=subprocess.DEVNULL,  # The .exe has no console handles to inherit
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=60
-            )
-        except subprocess.TimeoutExpired:
-            self.report_error("Changing the display scale timed out")
+            display, before, after = display_scale.toggle(
+                self.config["display"], self.config["display_scales"])
+        except display_scale.DisplayScaleError as e:
+            self.report_error(str(e), e.details)
             return
-        except OSError as e:
-            self.report_error("Could not start PowerShell", str(e))
-            return
+        log.info("Display scale changed on %s: %d%% -> %d%%", display.name, before, after)
 
-        if result.returncode == 0:
-            log.info("Display scale changed: %s", result.stdout.strip())
-        else:
-            details = (result.stderr.strip() or result.stdout.strip()
-                       or f"PowerShell exit code {result.returncode}")
-            self.report_error(
-                "Could not change the display scale. Is the DisplayConfig module installed?",
-                details
-            )
+    def _display_scale_text(self):
+        """The chosen display's scale now, for the flyout row."""
+        percent = display_scale.current_percent(self.config["display"])
+        return "" if percent is None else f"{percent}%"
 
     # ---------- Menu: optimize memory with WinMemoryCleaner ----------
 
@@ -649,7 +611,7 @@ Write-Output "$current% -> $target%"
             return
 
         try:
-            result = wmc.optimize()
+            result = wmc.optimize(os.path.expandvars(self.config["wmc_path"]))
         except wmc.SetupCancelled:
             log.info("WinMemoryCleaner task setup cancelled at the UAC prompt")
         except wmc.WmcError as e:
@@ -666,7 +628,7 @@ Write-Output "$current% -> $target%"
     # ---------- Menu: open WinMemoryCleaner ----------
 
     def open_win_memory_cleaner(self, icon, _item):
-        app_path = wmc.WMC_PATH
+        app_path = os.path.expandvars(self.config["wmc_path"])
 
         try:
             # WinMemoryCleaner needs admin rights, so Windows asks for approval (UAC)
@@ -694,7 +656,7 @@ Write-Output "$current% -> $target%"
     # ---------- Menu: open uTorrent ----------
 
     def open_utorrent(self, icon, _item):
-        app_path = os.path.expandvars(UTORRENT_PATH)
+        app_path = os.path.expandvars(self.config["utorrent_path"])
 
         try:
             # If uTorrent is already running, this brings its window up
@@ -713,15 +675,44 @@ Write-Output "$current% -> $target%"
 # Start
 # =========================
 
+def start_mode(args):
+    """"setup" or "uninstall" (the setup window), or "run" (the tray app)."""
+    if "--uninstall" in args:
+        return "uninstall"
+    if "--setup" in args:
+        return "setup"
+    # A TFR.exe outside the Startup folder is a download (or a newer version) to install
+    if installer.is_frozen() and not installer.is_installed_copy():
+        return "setup"
+    return "run"
+
+
+def run_setup(mode):
+    if not installer.claim(installer.SETUP_MUTEX):
+        log.info("Setup is already open, this copy exits")
+        return
+
+    log.info("TFR %s %s", __version__, mode)
+    has_config = CONFIG_PATH.exists()
+    config = load_config(CONFIG_PATH, create=False)
+    wizard.Wizard(mode, config, has_config, lambda c: write_config(c, CONFIG_PATH),
+                  DATA_DIR, __version__).run()
+
+
 def main():
     setup_logging(LOG_PATH)
+    flyout.enable_dpi_awareness()
+
+    mode = start_mode(sys.argv[1:])
+    if mode != "run":
+        run_setup(mode)
+        return
 
     if is_already_running():
         log.info("TFR is already running, this copy exits")
         return
 
     log.info("TFR %s starting", __version__)
-    flyout.enable_dpi_awareness()
     set_app_identity()
 
     config = load_config(CONFIG_PATH)

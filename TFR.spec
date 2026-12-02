@@ -50,6 +50,7 @@ UNUSED_TCL_TK_DATA = (
 
 a = Analysis(
     [str(PROJECT / "TFR.py")],
+    datas=[(str(PROJECT / "logo.ico"), ".")],  # The setup window's icon
     excludes=EXCLUDED_MODULES,
     optimize=2,  # Leave out docstrings and asserts
 )

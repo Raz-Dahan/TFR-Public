@@ -44,12 +44,14 @@ if ($requirementsHash -ne $installedHash) {
     Write-Host "Packages up to date"
 }
 
-# ----- 3. Close TFR if it runs from dist (Windows locks a running .exe) -----
+# ----- 3. Close dist\TFR.exe if it is open (Windows locks a running .exe) -----
+# Outside the Startup folder TFR.exe opens setup, so this is a setup window.
+# The installed TFR (in the Startup folder) is not touched.
 $running = @(Get-CimInstance Win32_Process -Filter "Name='TFR.exe'" |
     Where-Object { $_.ExecutablePath -eq $exePath })
 
 if ($running) {
-    Write-Host "Closing the TFR that runs from dist"
+    Write-Host "Closing the setup window that runs from dist"
     $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     foreach ($process in $running) {
         Wait-Process -Id $process.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
@@ -84,14 +86,9 @@ Assert-LastExitCode "PyInstaller"
 
 if (-not (Test-Path $exePath)) { throw "Build finished but $exePath was not found" }
 
-# ----- 5. Start the new TFR again if one was closed -----
-if ($running) {
-    Start-Process $exePath
-    Write-Host "Started the new TFR"
-}
-
 $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 1)
 $seconds = [math]::Round($timer.Elapsed.TotalSeconds)
 
 Write-Host ""
 Write-Host "Build complete: $exePath ($sizeMB MB, $seconds s)"
+Write-Host "Open it to install or update TFR."

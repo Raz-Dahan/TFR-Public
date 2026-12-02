@@ -3,7 +3,7 @@
 One window with two views:
 - main: RAM usage, the feature rows, and a bar with Settings and Exit
 - settings: text and panel color (black or white), which features to show,
-  and Bluetooth Auto-Off
+  Bluetooth Auto-Off, and setup (run it again, or uninstall)
 
 It draws sharp at any display scale and closes on Esc or when you click
 somewhere else.
@@ -37,7 +37,6 @@ user32 = ctypes.WinDLL("user32")
 shcore = ctypes.WinDLL("shcore")
 dwmapi = ctypes.WinDLL("dwmapi")
 
-MONITOR_DEFAULTTOPRIMARY = 1
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -88,13 +87,8 @@ def _monitor_dpi(monitor):
     return dpi_x.value
 
 
-def display_scale_percent():
-    """Current display scale of the main display, e.g. 175."""
-    monitor = user32.MonitorFromPoint(wintypes.POINT(0, 0), MONITOR_DEFAULTTOPRIMARY)
-    return round(_monitor_dpi(monitor) * 100 / 96)
-
-
-def _monitor_at_cursor():
+def monitor_at_cursor():
+    """(cursor, monitor rect, work area rect, DPI) of the display under the mouse."""
     cursor = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(cursor))
     monitor = user32.MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
@@ -341,7 +335,8 @@ class Flyout:
     FOCUS_CHECK_MS = 250
     REOPEN_GUARD_S = 0.5
 
-    def __init__(self, root, rows, read_memory, get_setting, set_setting, on_exit):
+    def __init__(self, root, rows, read_memory, get_setting, set_setting, on_exit,
+                 on_setup=None, on_uninstall=None):
         """rows: the feature rows. read_memory() -> (percent, used_gb, total_gb).
 
         get_setting(name) / set_setting(name, value) read and save "text_color"
@@ -349,7 +344,8 @@ class Flyout:
         Windows mode), "features" ({key: shown}), "bluetooth_auto_off" (on or
         off) and "bluetooth_idle_timeout" (minutes, one of
         bluetooth.TIMEOUT_OPTIONS).
-        on_exit() quits TFR.
+        on_exit() quits TFR. on_setup() and on_uninstall() open the setup
+        window; without them, the settings leave those rows out.
         """
         self.root = root
         self.rows = rows
@@ -357,6 +353,8 @@ class Flyout:
         self.get_setting = get_setting
         self.set_setting = set_setting
         self.on_exit = on_exit
+        self.on_setup = on_setup
+        self.on_uninstall = on_uninstall
 
         self.window = None
         self._canvas = None
@@ -428,7 +426,7 @@ class Flyout:
         self._targets = []
 
     def _open(self, view):
-        cursor, monitor, work, dpi = _monitor_at_cursor()
+        cursor, monitor, work, dpi = monitor_at_cursor()
         self._anchor = (cursor, monitor, work)
         self._scale = dpi / 96
         px = self._px
@@ -661,7 +659,34 @@ class Flyout:
                                   self._toggle_bluetooth_auto_off)
         y = self._draw_timeout(y, width, auto_off)
 
+        # ----- Setup -----
+        actions = [(label, action) for label, action in (
+            ("Run setup again", self.on_setup), ("Uninstall TFR", self.on_uninstall))
+            if action is not None]
+        if actions:
+            y = self._draw_divider(y, width)
+        for label, action in actions:
+            y = self._draw_action_row(y, width, label, action)
+
         return y + px(self.BOTTOM)
+
+    def _draw_action_row(self, y, width, label, action):
+        """A row that closes the flyout and does something, like opening setup."""
+        px, canvas, theme, fonts = self._px, self._canvas, self._theme, self._fonts
+        side, edge = px(self.SIDE), px(self.EDGE)
+        top, bottom = y, y + px(self.ROW)
+
+        highlight = canvas.create_image(edge, top, anchor="nw", state="hidden")
+        canvas.create_text(side, (top + bottom) // 2, anchor="w", text=label,
+                           font=fonts["label"], fill=theme.text)
+
+        def click():
+            self.hide()
+            action()
+
+        self._targets.append(_Target(
+            (edge, top, width - edge, bottom), click, highlight, (None, *self._row_images)))
+        return bottom
 
     def _draw_switch_row(self, y, width, label, on, click):
         """A label with a toggle switch on the right; the whole row is clickable."""

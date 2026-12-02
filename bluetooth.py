@@ -98,6 +98,39 @@ def _from_windows(method):
     return wrapper
 
 
+_radio_checks = {}  # Calls in flight, kept alive until Windows answers
+
+
+def check_radio(call_in_ui, on_result):
+    """Find out whether this computer has Bluetooth (for setup).
+
+    on_result(True or False) runs on the tkinter thread, through call_in_ui;
+    on_result(None) if Windows could not tell.
+    """
+    try:
+        rt = _load_windows_runtime()
+        operation = rt.Radio.get_radios_async()
+    except Exception as e:   # A missing package, or Windows refused
+        log.warning("Could not check for Bluetooth: %s", e)
+        call_in_ui(lambda: on_result(None))
+        return
+
+    key = id(operation)
+    _radio_checks[key] = operation
+
+    @_from_windows
+    def completed(op, _status):
+        _radio_checks.pop(key, None)
+        try:
+            found = any(radio.kind == rt.RadioKind.BLUETOOTH for radio in op.get_results())
+        except Exception as e:
+            log.warning("Could not check for Bluetooth: %s", e)
+            found = None
+        call_in_ui(lambda: on_result(found))
+
+    operation.completed = completed
+
+
 # =========================
 # Sleep and wake
 # =========================
