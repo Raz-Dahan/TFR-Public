@@ -1,0 +1,3 @@
+# Packages for building TFR.exe. build.ps1 installs them into its own environment.
+-r requirements.txt
+pyinstaller==6.21.0
