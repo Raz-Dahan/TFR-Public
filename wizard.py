@@ -179,7 +179,7 @@ class Wizard:
     def run(self):
         root = self.root = tk.Tk()
         root.withdraw()
-        root.title("TFR Setup")
+        root.title(installer.SETUP_TITLE)
         root.resizable(False, False)
         icon = installer.resource("logo.ico")
         if icon.exists():
@@ -386,7 +386,7 @@ class Wizard:
         else:
             text = f"TFR is installed. This replaces it with TFR {self.version} and keeps your settings."
         self._header("Update TFR", text)
-        self._footer(("Update", lambda: self._start_steps("update")),
+        self._footer(("Update", lambda: self._start_steps("update", save=False)),
                      ("Change settings", self._next))
 
     def _draw_features(self):
@@ -561,7 +561,10 @@ class Wizard:
                 text += (" The WinMemoryCleaner task was kept. To remove it, run in an admin "
                          f'PowerShell:  schtasks /Delete /TN "{wmc.TASK_NAME}" /F')
             self._header("TFR is uninstalled", text)
-        elif kind == "save":
+            self._footer(("Close", self._close))
+            return
+
+        if kind == "save":
             self._header("Saved", "TFR started again with your choices.")
         else:
             text = ("TFR runs now and starts with Windows. Its number is next to the clock; "
@@ -571,7 +574,13 @@ class Wizard:
                 text += (f"\n\nThe {Path(sys.executable).name} you downloaded is no longer "
                          "needed and can be deleted.")
             self._header("TFR is ready", text)
-        self._footer(("Close", self._close))
+        self._footer(("Open TFR", self._open_tfr), ("Close", self._close))
+
+    def _open_tfr(self):
+        """Close setup and open the panel of the TFR it just started."""
+        if not installer.open_tfr_panel():
+            log.warning("Could not open TFR's panel: it does not listen")
+        self.root.destroy()
 
     # =========================
     # Choices
@@ -713,12 +722,14 @@ class Wizard:
     # Steps
     # =========================
 
-    def _start_steps(self, kind):
+    def _start_steps(self, kind, save=True):
+        """kind: "install", "update", "save" or "uninstall". save=False only for a
+        plain update (the Update page), which keeps the settings as they are."""
         self.finished_kind = kind
         if kind == "uninstall":
             self.steps = self._uninstall_steps()
         else:
-            self.steps = self._install_steps(save=kind != "update")
+            self.steps = self._install_steps(save=save)
         self._run_steps()
 
     def _install_steps(self, save):

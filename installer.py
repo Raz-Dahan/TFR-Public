@@ -58,7 +58,9 @@ CURL = _folder("SystemRoot") / r"System32\curl.exe"
 # Names shared by every running TFR in this Windows session
 INSTANCE_MUTEX = "Local\\TFR-Tools-for-Raz"   # Held while TFR runs (one TFR at a time)
 EXIT_EVENT = "Local\\TFR-Exit"                 # Setup sets it to close the running TFR
+OPEN_EVENT = "Local\\TFR-Open"                 # Setup sets it to open the running TFR's panel
 SETUP_MUTEX = "Local\\TFR-Setup"               # One setup window at a time
+SETUP_TITLE = "TFR Setup"                      # The setup window's title
 PROCESS_NAME = "tfr.exe"                       # Ended if it ignores EXIT_EVENT (older TFRs).
                                                # Not TFR-Wizard.exe: setup itself
 
@@ -92,6 +94,16 @@ kernel32.SetEvent.argtypes = (wintypes.HANDLE,)
 kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
 kernel32.WaitForSingleObject.restype = wintypes.DWORD
 kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+ASFW_ANY = -1
+SW_RESTORE = 9
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.AllowSetForegroundWindow.argtypes = (wintypes.DWORD,)
+user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+user32.FindWindowW.restype = wintypes.HWND
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
 
 version_dll = ctypes.WinDLL("version")
 version_dll.GetFileVersionInfoSizeW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD))
@@ -210,20 +222,66 @@ def tfr_is_running():
     return False
 
 
-def listen_for_exit(on_exit):
-    """Call on_exit() (on another thread) when setup asks this TFR to close."""
-    event = kernel32.CreateEventW(None, False, False, EXIT_EVENT)  # Resets itself
+def _listen(name, on_signal, once):
+    """Call on_signal() (on another thread) each time another program sets the event name."""
+    event = kernel32.CreateEventW(None, False, False, name)  # Resets itself
     if not event:
-        log.warning("Setup will not be able to close TFR: %s", ctypes.WinError(ctypes.get_last_error()))
+        log.warning("Could not listen for %s: %s", name, ctypes.WinError(ctypes.get_last_error()))
         return
     _handles.append(event)
 
     def wait():
-        if kernel32.WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0:
-            log.info("Closing, as setup asked")
-            on_exit()
+        while kernel32.WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0:
+            on_signal()
+            if once:
+                return
 
-    threading.Thread(target=wait, name="exit-listener", daemon=True).start()
+    threading.Thread(target=wait, name=f"listener {name}", daemon=True).start()
+
+
+def listen_for_exit(on_exit):
+    """Call on_exit() (on another thread) when setup asks this TFR to close."""
+    def on_signal():
+        log.info("Closing, as setup asked")
+        on_exit()
+    _listen(EXIT_EVENT, on_signal, once=True)
+
+
+def listen_for_open(on_open):
+    """Call on_open() (on another thread) when setup asks this TFR to open its panel."""
+    _listen(OPEN_EVENT, on_open, once=False)
+
+
+def _set_event(name):
+    event = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, name)
+    if not event:
+        return False
+    kernel32.SetEvent(event)
+    kernel32.CloseHandle(event)
+    return True
+
+
+def _event_exists(name):
+    event = kernel32.OpenEventW(SYNCHRONIZE, False, name)
+    if event:
+        kernel32.CloseHandle(event)
+    return bool(event)
+
+
+def open_tfr_panel():
+    """Open the running TFR's panel. False if no TFR listens (an older version)."""
+    # Setup has the foreground now; let TFR bring its panel in front of everything
+    user32.AllowSetForegroundWindow(ASFW_ANY)
+    return _set_event(OPEN_EVENT)
+
+
+def focus_setup_window():
+    """Bring the open setup window to the front (when setup is started a second time)."""
+    hwnd = user32.FindWindowW("TkTopLevel", SETUP_TITLE)
+    if hwnd:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.SetForegroundWindow(hwnd)
+    return bool(hwnd)
 
 
 def close_running_tfr(timeout=10):
@@ -235,10 +293,7 @@ def close_running_tfr(timeout=10):
     if not tfr_is_running():
         return False
 
-    event = kernel32.OpenEventW(EVENT_MODIFY_STATE, False, EXIT_EVENT)
-    if event:
-        kernel32.SetEvent(event)
-        kernel32.CloseHandle(event)
+    if _set_event(EXIT_EVENT):
         if _wait_until(lambda: not tfr_is_running(), timeout):
             log.info("Closed the running TFR")
             return True
@@ -433,11 +488,16 @@ def copy_to_startup(source=None):
     log.info("Copied TFR to %s", INSTALLED_EXE)
 
 
-def start_and_wait(timeout=20, exe=None):
-    """Start TFR and wait until it runs."""
+def start_and_wait(timeout=60, exe=None):
+    """Start TFR and wait until it runs and can open its panel.
+
+    The first start of a new TFR.exe can take a while: Windows (and antivirus
+    software) check the new file before it runs.
+    """
     start_tfr(exe=exe)
     if not _wait_until(tfr_is_running, timeout):
         raise InstallError("TFR did not start", "See TFR.log")
+    _wait_until(lambda: _event_exists(OPEN_EVENT), 10)  # Its panel opens from now on
 
 
 # =========================

@@ -42,7 +42,7 @@ The project runs on **Windows only**.
    - for **Optimize memory**: the WinMemoryCleaner on this computer, or download the latest version from its GitHub page (checked against the release after the download)
    - for **uTorrent**: the uTorrent it found, or a link to its download page and a button to choose `uTorrent.exe`. Its installer offers extra programs to decline, so setup leaves installing it to you.
    - whether to turn on **Bluetooth Auto-Off** (only when the computer has Bluetooth)
-4. Click **Install**. Setup copies itself into the Startup folder (`shell:startup`) as `TFR.exe`, so TFR starts with Windows, and starts it.
+4. Click **Install**. Setup copies itself into the Startup folder (`shell:startup`) as `TFR.exe`, so TFR starts with Windows, and starts it. **Open TFR** then closes setup and opens TFR's panel.
 
 The downloaded `TFR-Wizard.exe` is not needed afterwards and can be deleted.
 
@@ -52,7 +52,7 @@ Once started, TFR keeps running in the background until you choose **Exit** from
 
 ### Update
 
-Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces it and starts the new one. **Change settings** goes through the setup pages first.
+Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces it in the Startup folder and starts the new one. **Change settings** goes through the setup pages first and saves what you choose there, the same as **Run setup again**.
 
 ### Change your choices
 

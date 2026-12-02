@@ -468,6 +468,8 @@ class TrayApp:
         threading.Thread(target=self._update_loop, name="icon-updater", daemon=True).start()
 
         self._ui_running = True
+        # Setup opens the panel when it is done ("Open TFR"), so the new TFR shows up
+        installer.listen_for_open(lambda: self.call_in_ui(self.flyout.show))
         try:
             self.root.mainloop()
         finally:
@@ -713,7 +715,8 @@ def start_mode(args):
 
 def run_setup(mode):
     if not installer.claim(installer.SETUP_MUTEX):
-        log.info("Setup is already open, this copy exits")
+        log.info("Setup is already open, this copy brings it to the front and exits")
+        installer.focus_setup_window()
         return
 
     log.info("TFR %s %s", __version__, mode)
