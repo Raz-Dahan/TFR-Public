@@ -152,7 +152,7 @@ Notes:
 - Any value that is missing or invalid falls back to its default, and the problem is written to the log.
 - **Display scale** switches from the first scale to the second, and from any other scale back to the first. A scale Windows does not offer for the display gives an error notification.
 - **Open WMC** opens WinMemoryCleaner with admin rights, so Windows asks for approval (UAC) every time.
-- Settings files of TFR 1.5 and older still work: their `display_id` is ignored, and the main display is used until setup is run again.
+- Settings files from TFR versions without setup still work: their `display_id` is ignored, and the main display is used until setup is run again.
 
 ## Log
 
