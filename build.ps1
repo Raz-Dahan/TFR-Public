@@ -7,6 +7,8 @@
 # - not inside AppData, because the Microsoft Store Python secretly redirects
 #   writes there to its own private folder
 
+param([string]$SigningThumbprint)
+
 $projectDir = $PSScriptRoot
 $buildRoot  = Join-Path $env:USERPROFILE ".tfr-build"
 $venvDir    = Join-Path $buildRoot "venv"
@@ -45,8 +47,7 @@ if ($requirementsHash -ne $installedHash) {
 }
 
 # ----- 3. Close dist\TFR-Wizard.exe if it is open (Windows locks a running .exe) -----
-# Outside the Startup folder it opens setup, so this is a setup window.
-# The installed TFR (in the Startup folder) is not touched.
+# Only the build output is targeted, never the installed app.
 $running = @(Get-CimInstance Win32_Process -Filter "Name='TFR-Wizard.exe'" |
     Where-Object { $_.ExecutablePath -eq $exePath })
 
@@ -85,6 +86,21 @@ if (Test-Path $exePath) {
 Assert-LastExitCode "PyInstaller"
 
 if (-not (Test-Path $exePath)) { throw "Build finished but $exePath was not found" }
+
+if ($SigningThumbprint) {
+    $certificate = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $SigningThumbprint -and $_.HasPrivateKey }
+    if (-not $certificate) { throw "Code signing certificate not found" }
+    $signature = Set-AuthenticodeSignature -FilePath $exePath -Certificate $certificate `
+        -HashAlgorithm SHA256 -TimestampServer "http://timestamp.digicert.com" -ErrorAction Stop
+    if ($signature.Status -ne "Valid" -or -not $signature.TimeStamperCertificate) {
+        throw "Could not verify timestamped signature: $($signature.StatusMessage)"
+    }
+} else {
+    Write-Warning "Unsigned build. Supply -SigningThumbprint to sign a release."
+}
+$hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
+Set-Content -LiteralPath "$exePath.sha256" -Value "$hash  TFR-Wizard.exe" -Encoding ascii
 
 $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 1)
 $seconds = [math]::Round($timer.Elapsed.TotalSeconds)

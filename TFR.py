@@ -5,12 +5,12 @@ opens a small panel (flyout.py) with a few shortcuts; a right click opens the
 same shortcuts as a plain menu. In the background it can turn Bluetooth off
 when nothing is connected (bluetooth.py).
 
-Started from anywhere but the Startup folder (TFR-Wizard.exe, as downloaded),
-it opens setup instead (wizard.py), which installs it there as TFR.exe.
+The downloaded wizard installs TFR.exe for the current user.
 """
 
 import copy
-import functools
+import tempfile
+import time
 import json
 import logging
 import os
@@ -20,21 +20,19 @@ import tkinter as tk
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-import psutil
 import pystray
-from PIL import Image, ImageDraw, ImageFont
+from tray import BLACK, WHITE, TrayIcon, read_memory
 
 import app_identity
 import bluetooth
 import display_scale
 import flyout
 import installer
-import wizard
 import wmc
 from flyout import Row
 
 
-__version__ = "1.5.1"
+__version__ = "1.7.0"
 
 log = logging.getLogger("TFR")
 
@@ -43,14 +41,6 @@ log = logging.getLogger("TFR")
 # Settings
 # =========================
 
-WHITE = (255, 255, 255)
-BLACK = (0, 0, 0)
-
-ICON_SIZE = 100
-FONT_FILE = "segoeui.ttf"
-
-# Settings and log live in %APPDATA%\TFR, not next to TFR.exe:
-# TFR.exe usually sits in the Startup folder, and Windows opens every file there at login.
 DATA_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "TFR"
 CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "TFR.log"
@@ -81,7 +71,7 @@ DEFAULT_CONFIG = {
 # TFR's identity in Windows. With the Start menu shortcut APP_NAME.lnk, Windows
 # shows APP_NAME and the TFR logo at the top of TFR's notifications (see
 # app_identity.py). Without it, Windows shows an old snapshot of the tray icon.
-APP_ID = "RazDahan.TFR"
+APP_ID = app_identity.APP_ID
 APP_NAME = "TFR"
 
 ERROR_CANCELLED = 1223  # The user clicked "No" on the UAC prompt
@@ -115,10 +105,7 @@ CONFIG_CHECKS = {
         and all(choice in SETUP_CHOICES for choice in v)
         and len(set(v)) == len(v)
     ),
-    "features": lambda v: (
-        isinstance(v, dict)
-        and all(key in FEATURES and isinstance(shown, bool) for key, shown in v.items())
-    ),
+    "features": lambda v: isinstance(v, dict),
     "bluetooth_auto_off": lambda v: isinstance(v, bool),
     "bluetooth_idle_timeout": lambda v: _is_int(v) and v in bluetooth.TIMEOUT_OPTIONS,
     "wmc_path": lambda v: isinstance(v, str) and v != "",
@@ -131,47 +118,50 @@ OLD_CONFIG_KEYS = ("display_id",)   # Replaced by "display", which setup picks
 _config_lock = threading.Lock()
 
 
-def load_config(path, create=True):
-    """Read config.json, falling back to defaults for anything missing or invalid.
-
-    If the file does not exist yet, it is created with the default values
-    (unless create is False).
-    """
-    config = copy.deepcopy(DEFAULT_CONFIG)
-
-    if not path.exists():
-        if create:
-            try:
-                write_config(DEFAULT_CONFIG, path)
-                log.info("Created default config: %s", path)
-            except OSError as e:
-                log.warning("Could not create %s: %s", path, e)
-        return config
-
-    try:
-        # utf-8-sig: Notepad may save the file with a BOM
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError) as e:
-        log.error("Could not read %s, using defaults: %s", path, e)
-        return config
-
+def _decode(raw: bytes) -> dict:
+    data = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(data, dict):
-        log.error("%s must contain a JSON object, using defaults", path)
+        raise ValueError("Settings must be a JSON object")
+    return data
+
+
+def _backup(path: Path) -> Path:
+    return path.with_name(path.name + ".bak")
+
+
+def load_config(path: Path, create=True) -> dict:
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    for source in (path, _backup(path)):
+        try:
+            data = _decode(source.read_bytes())
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError) as error:
+            log.warning("Cannot read %s: %s", source, error)
+            continue
+        if source != path:
+            log.warning("Using previous settings from %s", source)
+        break
+    else:
+        if create and not path.exists():
+            save_config(config, path)
         return config
 
     for key, value in data.items():
+        if key in OLD_CONFIG_KEYS:
+            continue
         check = CONFIG_CHECKS.get(key)
-        if check is None:
-            if key not in OLD_CONFIG_KEYS:
-                log.warning("Unknown config key ignored: %s", key)
-        elif check(value):
-            config[key] = value
+        if check is not None and not check(value):
+            log.warning("Invalid setting %s, using default", key)
+        elif key == "features":
+            for feature, shown in value.items():
+                if feature not in FEATURES or isinstance(shown, bool):
+                    config[key][feature] = shown
+                else:
+                    log.warning("Ignoring invalid visibility for %s", feature)
         else:
-            log.warning("Invalid value for %s (%r), using default %r",
-                        key, value, DEFAULT_CONFIG[key])
-
-    # Features missing from the file are shown
-    config["features"] = {**DEFAULT_CONFIG["features"], **config["features"]}
+            # Round-trip newer keys without applying unknown settings.
+            config[key] = value
 
     # Settings from before "included" existed: what they show counts as included
     # (saved with the next change)
@@ -190,19 +180,43 @@ def load_config(path, create=True):
     return config
 
 
+def _replace(path: Path, data: bytes) -> None:
+    # A same-directory rename keeps readers from seeing partial JSON.
+    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
 def write_config(config, path):
-    """Write the settings to config.json. Raises OSError."""
+    """Save atomically, keeping the last readable settings for recovery."""
     with _config_lock:
+        payload = (json.dumps(config, indent=4) + "\n").encode("utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(config, indent=4) + "\n", encoding="utf-8")
+        try:
+            previous = path.read_bytes()
+            _decode(previous)
+        except (FileNotFoundError, ValueError, RecursionError):
+            pass
+        else:
+            if previous == payload:
+                return
+            _replace(_backup(path), previous)
+        _replace(path, payload)
 
 
 def save_config(config, path):
-    """Write the settings to config.json (after a change in the flyout's settings)."""
     try:
         write_config(config, path)
-    except OSError as e:
-        log.error("Could not save %s: %s", path, e)
+        return True
+    except (OSError, TypeError, ValueError, RecursionError) as error:
+        log.error("Could not save %s: %s", path, error)
+        return False
 
 
 # =========================
@@ -276,10 +290,6 @@ def is_already_running():
 # RAM monitor
 # =========================
 
-def read_ram_percent():
-    return round(psutil.virtual_memory().percent)
-
-
 def system_colors():
     """Colors that match the Windows mode: white text on black in dark mode, and the opposite."""
     if flyout.windows_uses_light_mode():
@@ -295,66 +305,15 @@ def optimization_message(result):
     return message
 
 
-def read_memory():
-    """(percent used, GB used, GB total), as Task Manager counts them."""
-    memory = psutil.virtual_memory()
-    used = memory.total - memory.available
-    return round(memory.percent), used / 2**30, memory.total / 2**30
-
-
-# =========================
-# Create tray icon image
-# =========================
-
-@functools.cache
-def get_font():
-    """Load the icon font once, instead of reading it from disk on every redraw."""
-    font_size = int(0.75 * ICON_SIZE)
-
-    try:
-        return ImageFont.truetype(FONT_FILE, font_size)
-    except OSError:
-        log.warning("Font %s not found, using Pillow's built-in font", FONT_FILE)
-        return ImageFont.load_default(font_size)
-
-
-def create_icon(usage_percentage, color):
-    image = Image.new("RGBA", (ICON_SIZE, ICON_SIZE), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    font = get_font()
-
-    usage_text = str(usage_percentage)
-
-    bbox = draw.textbbox((0, 0), usage_text, font=font)
-    usage_width = bbox[2] - bbox[0]
-    usage_height = bbox[3] - bbox[1]
-
-    icon_center_x = ICON_SIZE / 2
-    icon_center_y = ICON_SIZE / 2
-
-    usage_x = icon_center_x - usage_width / 2
-    usage_y = icon_center_y - int(usage_height / 1.05)
-
-    draw.text(
-        (usage_x, usage_y),
-        usage_text,
-        font=font,
-        fill=color
-    )
-
-    return image
-
-
 # =========================
 # Tray app
 # =========================
 
 class TrayApp:
-    """Three threads work together:
+    """The UI and tray have separate message loops:
 
     - main thread: the tkinter loop, which draws the flyout
-    - "tray": the tray icon and its right-click menu (pystray)
-    - "icon-updater": redraws the tray icon when RAM usage changes
+    - "tray": RAM timer, icon and right-click menu (pystray)
     tkinter may only be used from the main thread, so the other threads go
     through call_in_ui(). Bluetooth Auto-Off also lives on the main thread;
     Windows reports Bluetooth changes on its own threads, through call_in_ui().
@@ -370,46 +329,45 @@ class TrayApp:
         self.bluetooth = None
 
         self._stop = threading.Event()
-        self._wake = threading.Event()  # Set to redraw right away
-        self._icon_ready = threading.Event()
         self._scale_lock = threading.Lock()
         self._optimize_lock = threading.Lock()
         self._ui_running = False
+        self._features = self._define_features()
+
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
 
     def _build_menu(self):
-        def shown(feature):
-            return lambda item: self.config["features"].get(feature, True)
+        items = [pystray.MenuItem("Open TFR", self._on_left_click, default=True, visible=False)]
+        for row, commands in self._features:
+            def visible(item, key=row.key):
+                return self.config["features"].get(key, True)
+            for label, action in commands:
+                items.append(pystray.MenuItem(label, action, visible=visible))
+        items.append(pystray.MenuItem("Exit", self.exit_program))
+        return pystray.Menu(*items)
 
-        return pystray.Menu(
-            # Hidden default item: pystray runs it on a left click
-            pystray.MenuItem("Open TFR", self._on_left_click, default=True, visible=False),
-            pystray.MenuItem("Toggle Text Color", self.toggle_text_color,
-                             visible=shown("text_color")),
-            pystray.MenuItem("Toggle Display Scale", self.toggle_display_scale,
-                             visible=shown("display_scale")),
-            pystray.MenuItem("Optimize Memory", self.optimize_memory,
-                             visible=shown("optimize_memory")),
-            pystray.MenuItem("Open WMC", self.open_win_memory_cleaner,
-                             visible=shown("optimize_memory")),
-            pystray.MenuItem("Open GlideX", self.open_glidex, visible=shown("glidex")),
-            pystray.MenuItem("Open uTorrent", self.open_utorrent, visible=shown("utorrent")),
-            pystray.MenuItem("Exit", self.exit_program)
+    def _define_features(self):
+        """Keep a shortcut's row, menu actions and shared visibility key together."""
+        def feature(key, glyph, label, menu, action, *, extra=(), **options):
+            row = Row(chr(glyph), label, lambda: action(None, None), key=key, **options)
+            return row, ((menu, action), *extra)
+
+        return (
+            feature("text_color", 0xE790, "Text color", "Toggle Text Color",
+                    self.toggle_text_color, value=lambda: "White" if self.text_color == WHITE else "Black"),
+            feature("display_scale", 0xE7F4, "Display scale", "Toggle Display Scale",
+                    self.toggle_display_scale, value=self._display_scale_text),
+            feature("optimize_memory", 0xEA99, "Optimize memory", "Optimize Memory",
+                    self.optimize_memory, extra=(("Open WMC", self.open_win_memory_cleaner),)),
+            feature("glidex", 0xEBC6, "GlideX", "Open GlideX", self.open_glidex),
+            feature("utorrent", 0xE896, "uTorrent", "Open uTorrent", self.open_utorrent,
+                    button=(chr(0xE8B7), self.open_utorrent_folder)),
         )
 
     def _flyout_rows(self):
-        return [
-            Row(chr(0xE790), "Text color", lambda: self.toggle_text_color(None, None),
-                value=lambda: "White" if self.text_color == WHITE else "Black",
-                key="text_color"),
-            Row(chr(0xE7F4), "Display scale", lambda: self.toggle_display_scale(None, None),
-                value=self._display_scale_text, key="display_scale"),
-            Row(chr(0xEA99), "Optimize memory", lambda: self.optimize_memory(None, None),
-                key="optimize_memory"),
-            Row(chr(0xEBC6), "GlideX", lambda: self.open_glidex(None, None),
-                key="glidex"),
-            Row(chr(0xE896), "uTorrent", lambda: self.open_utorrent(None, None),
-                key="utorrent"),
-        ]
+        return [row for row, commands in self._features]
 
     # ---------- Settings (changed from the flyout) ----------
 
@@ -435,14 +393,15 @@ class TrayApp:
         self.config[name] = value
 
         if name in ("text_color", "follow_system"):
-            self._wake.set()  # Redraw the tray icon now
+            if self.icon is not None:
+                self.icon.refresh()
         elif name == "features" and self.icon is not None:
-            self.icon.update_menu()  # Show or hide items in the right-click menu
+            self.icon.request_menu()  # Show or hide items in the right-click menu
         elif name in ("bluetooth_auto_off", "bluetooth_idle_timeout"):
             self.call_in_ui(self._apply_bluetooth_settings)
 
-        if self.config_path is not None:
-            save_config(self.config, self.config_path)
+        if self.config_path is not None and not save_config(self.config, self.config_path):
+            self.notify("Settings changed for this session only. Could not save config.json.")
 
     def _apply_bluetooth_settings(self):
         self.bluetooth.configure(self.config["bluetooth_auto_off"],
@@ -450,79 +409,89 @@ class TrayApp:
 
     def run(self):
         self.root = tk.Tk()
+        self.root.report_callback_exception = sys.excepthook
         self.root.withdraw()  # Only the flyout is ever shown
         self.flyout = flyout.Flyout(
             self.root, self._flyout_rows(), read_memory,
             self.get_setting, self.set_setting, self.quit,
             on_setup=lambda: installer.start_tfr("--setup"),
-            on_uninstall=lambda: installer.start_tfr("--uninstall"))
+            on_uninstall=lambda: installer.start_tfr("--uninstall"),
+            icon_rect=self.tray_icon_rect)
 
         # Started from inside the UI loop, which Windows' replies are handed to
         self.bluetooth = bluetooth.AutoOff(self.root, self.call_in_ui)
         self.root.after(0, self._apply_bluetooth_settings)
 
-        installer.listen_for_exit(self.quit)  # Setup closes TFR to update or uninstall it
-
         tray_thread = threading.Thread(target=self._run_tray, name="tray", daemon=True)
-        tray_thread.start()
-        threading.Thread(target=self._update_loop, name="icon-updater", daemon=True).start()
-
         self._ui_running = True
-        # Setup opens the panel when it is done ("Open TFR"), so the new TFR shows up
+        tray_thread.start()
+        installer.listen_for_exit(self.quit)
         installer.listen_for_open(lambda: self.call_in_ui(self.flyout.show))
         try:
             self.root.mainloop()
         finally:
             self._ui_running = False
-            self.quit()
+            self._stop.set()
+            if self.icon is not None:
+                try:
+                    self.icon.stop()
+                except Exception:
+                    log.exception("Could not remove the tray icon")
+            self.flyout.hide(animate=False)
             self.bluetooth.close()
             tray_thread.join(timeout=3)  # Let the tray icon remove itself
             self.root.destroy()
 
     def _run_tray(self):
         try:
-            self.icon = pystray.Icon(
-                "RAM Display",
-                create_icon(read_ram_percent(), self.text_color),
-                "RAM Display",
-                self._build_menu()
-            )
-            self._icon_ready.set()
-            self.icon.run()
+            self.icon = TrayIcon(self)
+            if not self.stopping:
+                self.icon.run()
         except Exception:
             log.exception("The tray icon stopped with an error")
         finally:
             # Without a tray icon there is no way to use TFR, so stop everything
-            self._icon_ready.set()
             self._stop.set()
-            self._wake.set()
             self.call_in_ui(self._quit_ui)
 
     def call_in_ui(self, func):
         """Run func on the main (tkinter) thread."""
-        if not self._ui_running:
+        if not self._ui_running or (self._stop.is_set() and func != self._quit_ui):
             return
         try:
             # tkinter passes calls from other threads to its own thread
-            self.root.after(0, func)
-        except RuntimeError:
+            def dispatch():
+                if self._ui_running and (not self._stop.is_set() or func == self._quit_ui):
+                    func()
+            self.root.after(0, dispatch)
+        except (RuntimeError, tk.TclError):
             pass  # The UI loop just stopped
 
     def _on_left_click(self, icon, _item):
-        self.call_in_ui(self.flyout.toggle)
+        clicked = time.monotonic()
+        self.call_in_ui(lambda: self.flyout.toggle(clicked))
+
+    def environment_changed(self):
+        # Changes a revision counter only. No Tk calls on the tray thread.
+        if not self._stop.is_set():
+            self.flyout.environment_changed()
+
+    def dismiss_panel(self):
+        self.call_in_ui(lambda: self.flyout.hide(animate=False))
+
+    def tray_icon_rect(self):
+        """Where the tray icon is on the screen, or None.
+
+        pystray keeps the icon's window in _hwnd, and adds the icon as number 0.
+        """
+        hwnd = getattr(self.icon, "_hwnd", None)
+        return flyout.notify_icon_rect(hwnd) if hwnd else None
 
     def quit(self):
-        if not self._stop.is_set():
-            log.info("Exiting")
+        if self._stop.is_set():
+            return
+        log.info("Exiting")
         self._stop.set()
-        self._wake.set()
-
-        if self.icon is not None:
-            try:
-                self.icon.stop()
-            except Exception:
-                log.exception("Could not remove the tray icon")
-
         self.call_in_ui(self._quit_ui)
 
     def _quit_ui(self):
@@ -536,7 +505,7 @@ class TrayApp:
         Windows shows the title in bold under its own header line, which shows
         the TFR logo and APP_NAME for every notification.
         """
-        if self.icon is None:
+        if self.icon is None or self._stop.is_set():
             return
         try:
             self.icon.notify(message[:250], title[:60])  # Windows limits: 256 and 64
@@ -552,69 +521,51 @@ class TrayApp:
 
         self.notify(f"{message}\nDetails in {LOG_PATH}")
 
-    # ---------- Update tray icon ----------
-
-    def _update_loop(self):
-        interval = self.config["refresh_interval_seconds"]
-        shown = None
-        last_error = None
-
-        self._icon_ready.wait()
-
-        while not self._stop.is_set():
-            self._wake.clear()
-
-            try:
-                state = (read_ram_percent(), self.text_color)
-
-                # Redraw only when the number or color changed: every redraw makes
-                # pystray write a temporary .ico file to disk and reload it.
-                if state != shown:
-                    usage, color = state
-                    self.icon.icon = create_icon(usage, color)
-                    self.icon.title = f"RAM Usage: {usage}%"
-                    shown = state
-
-                last_error = None
-
-            except Exception as e:
-                if repr(e) != last_error:  # Log each new error once, not every refresh
-                    log.exception("Could not update the tray icon")
-                    last_error = repr(e)
-
-            self._wake.wait(interval)
-
     # ---------- Menu: toggle text color ----------
 
     def toggle_text_color(self, icon, _item):
-        self.set_setting("text_color", "black" if self.text_color == WHITE else "white")
+        if icon is not None:
+            self.call_in_ui(lambda: self.toggle_text_color(None, None))
+        else:
+            self.set_setting("text_color", "black" if self.text_color == WHITE else "white")
 
     # ---------- Menu: toggle Windows display scale ----------
 
-    def toggle_display_scale(self, icon, _item):
-        threading.Thread(
-            target=self._run_display_scale_toggle,
-            name="display-scale",
-            daemon=True
-        ).start()
-
-    def _run_display_scale_toggle(self):
-        if not self._scale_lock.acquire(blocking=False):
-            log.info("Display scale change already running, ignoring click")
+    def _start_action(self, name, lock, action):
+        """Reserve the action before creating its worker, even on rapid clicks."""
+        if self._stop.is_set() or not lock.acquire(blocking=False):
             return
 
+        def run():
+            try:
+                if not self._stop.is_set():
+                    action()
+            except Exception:
+                log.exception("%s failed", name)
+                self.notify(f"{name} failed. See {LOG_PATH}")
+            finally:
+                lock.release()
+
         try:
-            self._change_display_scale()
-        finally:
-            self._scale_lock.release()
+            threading.Thread(target=run, name=name, daemon=True).start()
+        except RuntimeError:
+            lock.release()
+            log.exception("Could not start %s", name)
+            self.notify(f"Could not start {name}")
+
+    def toggle_display_scale(self, icon, _item):
+        self._start_action("display-scale", self._scale_lock, self._change_display_scale)
 
     def _change_display_scale(self):
+        # From the first scale to the second, and from any other back to the first
         try:
             display, before, after = display_scale.toggle(
                 self.config["display"], self.config["display_scales"])
         except display_scale.DisplayScaleError as e:
             self.report_error(str(e), e.details)
             return
+        if not self.stopping:
+            self.icon.refresh()
         log.info("Display scale changed on %s: %d%% -> %d%%", display.name, before, after)
 
     def _display_scale_text(self):
@@ -625,17 +576,9 @@ class TrayApp:
     # ---------- Menu: optimize memory with WinMemoryCleaner ----------
 
     def optimize_memory(self, icon, _item):
-        threading.Thread(
-            target=self._run_optimization,
-            name="optimize-memory",
-            daemon=True
-        ).start()
+        self._start_action("optimize-memory", self._optimize_lock, self._run_optimization)
 
     def _run_optimization(self):
-        if not self._optimize_lock.acquire(blocking=False):
-            log.info("Memory optimization already running, ignoring click")
-            return
-
         try:
             result = wmc.optimize(os.path.expandvars(self.config["wmc_path"]))
         except wmc.SetupCancelled:
@@ -646,10 +589,10 @@ class TrayApp:
             log.exception("Memory optimization failed")
             self.notify(f"Memory optimization failed\nDetails in {LOG_PATH}")
         else:
-            self._wake.set()  # Show the new RAM usage in the tray icon right away
+            if self.stopping:
+                return
+            self.icon.refresh()
             self.notify(optimization_message(result), title="Windows Memory Cleaner")
-        finally:
-            self._optimize_lock.release()
 
     # ---------- Menu: open WinMemoryCleaner ----------
 
@@ -691,6 +634,15 @@ class TrayApp:
         except OSError as e:
             self.report_error("Could not open uTorrent", f"{app_path}: {e}")
 
+    def open_utorrent_folder(self):
+        folder = os.path.dirname(os.path.expandvars(self.config["utorrent_path"]))
+
+        try:
+            os.startfile(folder)  # Opens it in File Explorer
+            log.info("Opened %s", folder)
+        except OSError as e:
+            self.report_error("Could not open the uTorrent folder", f"{folder}: {e}")
+
     # ---------- Menu: exit ----------
 
     def exit_program(self, icon, _item):
@@ -707,7 +659,7 @@ def start_mode(args):
         return "uninstall"
     if "--setup" in args:
         return "setup"
-    # A TFR.exe outside the Startup folder is a download (or a newer version) to install
+    # A TFR.exe outside the installation directory is a download (or a newer version) to install
     if installer.is_frozen() and not installer.is_installed_copy():
         return "setup"
     return "run"
@@ -720,8 +672,9 @@ def run_setup(mode):
         return
 
     log.info("TFR %s %s", __version__, mode)
-    has_config = CONFIG_PATH.exists()
+    has_config = CONFIG_PATH.exists() or _backup(CONFIG_PATH).exists()
     config = load_config(CONFIG_PATH, create=False)
+    import wizard
     wizard.Wizard(mode, config, has_config, lambda c: write_config(c, CONFIG_PATH),
                   DATA_DIR, __version__).run()
 

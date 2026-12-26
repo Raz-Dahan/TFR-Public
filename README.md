@@ -10,14 +10,16 @@ It shows the current RAM usage as a number inside the tray icon.
 - **Display scale** - switch the Windows display scale between two values chosen in setup; the current scale is shown on the right
 - **Optimize memory** - run a [WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner) optimization directly, without opening it, and show how much memory was freed (see [Optimize memory](#optimize-memory))
 - **GlideX** - start ASUS GlideX (installed from the Microsoft Store)
-- **uTorrent** - start uTorrent (or bring up its window if it is already running)
+- **uTorrent** - start uTorrent (or bring up its window if it is already running); the folder icon on the right opens uTorrent's folder
 
 At the bottom of the panel, the gear opens **Settings** and the power button exits TFR (their names show when you hover over them). The panel closes with `Esc` or a click anywhere else.
+
+The panel works like Windows 11's own taskbar flyouts (such as Quick Settings): it opens centered over the TFR icon, the same distance above the taskbar (also with an auto-hiding taskbar), slides up from behind the taskbar and back down when it closes, and has the same rounded corners and shadow. With **Animation effects** turned off in Windows, it just appears.
 
 **Settings** (in the panel):
 
 - **Text color** - the number in the tray icon: black or white
-- **Panel color** - the panel itself: black or white
+- **Panel color** - the panel itself: black (the color of Windows' dark taskbar) or white
 - **Match Windows mode** (on by default) - take both colors from the Windows mode: dark mode gives white text and a black panel, light mode gives black text and a white panel. Choosing a color by hand turns it off.
 - **Show in panel** - tick the shortcuts you want; unticked ones are hidden from the panel and the right-click menu
 - **Bluetooth Auto-Off** - automatically turn off Bluetooth when no devices are connected, after the time chosen in **Turn off after** (10 minutes to 2 hours, 30 minutes by default). See [Bluetooth Auto-Off](#bluetooth-auto-off).
@@ -35,24 +37,32 @@ The project runs on **Windows only**.
 ## Install
 
 1. Download `TFR-Wizard.exe` from the latest [Release](https://github.com/Raz-Dahan/TFR-Public/releases/latest).
-2. Open it. TFR is not signed, so Windows may show **Windows protected your PC**. Click **More info**, then **Run anyway**.
+2. Open the wizard. If Windows blocks the file, see [Windows security](#windows-security).
 3. The setup window asks:
    - which features TFR includes (GlideX is offered only on ASUS computers, or when it is installed). Only these are in its panel, menu and settings.
    - for **Display scale**: which display, and the two scales to switch between (only the scales Windows offers for that display)
    - for **Optimize memory**: the WinMemoryCleaner on this computer, or download the latest version from its GitHub page (checked against the release after the download)
    - for **uTorrent**: the uTorrent it found, or a link to its download page and a button to choose `uTorrent.exe`. Its installer offers extra programs to decline, so setup leaves installing it to you.
    - whether to turn on **Bluetooth Auto-Off** (only when the computer has Bluetooth)
-4. Click **Install**. Setup copies itself into the Startup folder (`shell:startup`) as `TFR.exe`, so TFR starts with Windows, and starts it. **Open TFR** then closes setup and opens TFR's panel.
+4. Choose **Start TFR when I sign in** if you want automatic startup. It is off on new installs. Click **Install**. Setup installs `%LOCALAPPDATA%\Programs\TFR\TFR.exe` for your account and launches it. **Open TFR** opens the panel.
 
 The downloaded `TFR-Wizard.exe` is not needed afterwards and can be deleted.
 
 > Windows may hide a new tray icon behind the `^` next to the clock. To keep TFR's number in sight, drag it from there to the taskbar, or turn TFR on in Windows Settings > Personalization > Taskbar > **Other system tray icons**.
 
+RAM sampling pauses while your session is locked. TFR refreshes the icon when you return and responds to changes in display scale and Windows theme.
+
 Once started, TFR keeps running in the background until you choose **Exit** from its menu. Starting it a second time does nothing: only one TFR runs at a time.
+
+### Windows security
+
+Automatic startup uses a [Windows Startup shortcut](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows) (`shell:startup\TFR.lnk`). You can change the choice in **Run setup again**. If Windows blocks shortcut creation, TFR can still run manually from Start or its installation folder. Check **Settings > Apps > Startup** if Windows has disabled the entry.
+
+[SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) may warn about a new or unsigned download. Check the release source and compare `Get-FileHash .\TFR-Wizard.exe -Algorithm SHA256` with the published checksum when available. If Defender quarantines a file, keep protection enabled and report the detection name, file hash and version to the maintainer. Maintainers can [submit a suspected false positive to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission).
 
 ### Update
 
-Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces it in the Startup folder and starts the new one. **Change settings** goes through the setup pages first and saves what you choose there, the same as **Run setup again**.
+Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces the application and starts the new one. Setup detects older Startup installations and removes the old executable after the new copy starts and the sign-in preference is applied. **Change settings** goes through the setup pages first and saves what you choose there, the same as **Run setup again**.
 
 ### Change your choices
 
@@ -62,7 +72,7 @@ In the panel, open **Settings** and click **Run setup again**. Saving restarts T
 
 In the panel, open **Settings** and click **Uninstall TFR** (or run `TFR-Wizard.exe --uninstall`). It removes:
 
-- TFR from the Startup folder
+- the installed executable and any TFR Startup shortcut or legacy Startup executable
 - its settings and log (`%APPDATA%\TFR`)
 - its Start menu shortcut
 - the WinMemoryCleaner scheduled task, if there is one (Windows asks for admin approval)
@@ -111,7 +121,7 @@ Settings are stored in:
 %APPDATA%\TFR\config.json
 ```
 
-Setup writes the file. The colors, the shown shortcuts and Bluetooth Auto-Off are changed in the panel's **Settings**; the included features, the display, the scales and the program paths in **Run setup again**. To edit another value, press `Win + R`, type `%APPDATA%\TFR` and press Enter, edit the file in any text editor, then restart TFR.
+Setup writes the file atomically. TFR keeps the previous readable version in `config.json.bak` and uses it if the main file becomes unreadable. The colors, the shown shortcuts and Bluetooth Auto-Off are changed in the panel's **Settings**; the included features, the display, the scales and the program paths in **Run setup again**. To edit another value, press `Win + R`, type `%APPDATA%\TFR` and press Enter, edit the file in any text editor, then restart TFR.
 
 ```json
 {
@@ -244,10 +254,14 @@ The script:
 
 - creates a separate virtual environment in `%USERPROFILE%\.tfr-build` (outside the project, so OneDrive does not sync it)
 - installs the packages from `requirements-build.txt` there, only when it or `requirements.txt` changed
-- closes `dist\TFR-Wizard.exe` if it is open (the installed TFR in the Startup folder is not touched)
+- closes `dist\TFR-Wizard.exe` if it is open (the installed TFR is not touched)
 - builds a single `dist\TFR-Wizard.exe` (about 12 MB)
 
-Open `dist\TFR-Wizard.exe` to install it or update the installed TFR. It is the same program as the installed TFR: outside the Startup folder it always opens setup, and setup copies it there as `TFR.exe`, which runs TFR. Either one takes `--setup` or `--uninstall`.
+Open `dist\TFR-Wizard.exe` to install it or update the installed TFR. It is the same program as the installed TFR: outside the installation directory it opens setup. The installed `TFR.exe` runs the tray app. Either one takes `--setup` or `--uninstall`.
+
+The build also writes `dist\TFR-Wizard.exe.sha256`. For a signed release, run `.\build.ps1 -SigningThumbprint <thumbprint>` with a trusted code signing certificate in the current user's Personal store. The build verifies the timestamped signature before writing the checksum. Without the parameter the build is unsigned.
+
+Run `python -m unittest discover -s tests` on a Windows desktop to check the UI, tray, settings, Bluetooth and installer.
 
 What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not use (such as OpenSSL and Tcl's time zone files) are left out, which keeps the file small and makes it start faster. Setup downloads through Windows' own `curl.exe`. The version in the file's Properties comes from `__version__` in `TFR.py`.
 
@@ -258,9 +272,11 @@ What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not us
 | File | Purpose |
 |---|---|
 | `TFR.py` | The app: tray icon, menu, actions, settings and log; starts setup when needed |
+| `tray.py` | Windows tray icon, RAM timer, theme and session changes, Explorer recovery |
 | `flyout.py` | The panel that opens on a left click |
+| `shadow.py` | The panel's rounded edge and shadow, and its slide in and out |
 | `wizard.py` | The setup window: install, update, change choices, uninstall |
-| `installer.py` | What setup does: find programs, download WinMemoryCleaner, copy to Startup, close and start TFR |
+| `installer.py` | What setup does: find programs, download WinMemoryCleaner, install and manage the Startup shortcut, close and start TFR |
 | `display_scale.py` | Reads and changes the display scale through Windows' display API |
 | `app_identity.py` | TFR's name and logo in notifications (the Start menu shortcut) |
 | `wmc.py` | Optimize memory with WinMemoryCleaner, through the scheduled task |
@@ -276,17 +292,19 @@ What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not us
 
 Most options are in `config.json` (see [Settings](#settings)).
 
-To change how the tray icon looks, edit `TFR.py`:
+To change how the tray icon looks, edit `tray.py`:
 
-- `ICON_SIZE` and `FONT_FILE` near the top
-- `create_icon()` for the text size and position
+- `ICON_FONT`, `ICON_FONT_SIZE` and `ICON_TEXT_MIDDLE` near the top, for the number's font, size and height
+- `create_icon()` for how it is drawn. The icon is drawn at the exact size Windows shows tray icons at, so the number stays sharp.
 
 To change the panel, edit `flyout.py`:
 
 - the size and font constants at the top of the `Flyout` class
-- the `DARK` and `LIGHT` colors (the black and the white panel)
+- the `DARK` and `LIGHT` colors (the black and the white panel). The grays are worked out from the panel and text colors, at the strengths listed there.
 
-The panel's rows are listed in `_flyout_rows()` in `TFR.py`. The setup pages are the `_draw_...` methods in `wizard.py`.
+The shadow, corners and slide timing are at the top of `shadow.py`.
+
+The panel's rows are defined in `_define_features()` in `TFR.py`. The setup pages are the `_draw_...` methods in `wizard.py`.
 
 ---
 

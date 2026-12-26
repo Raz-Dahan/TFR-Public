@@ -13,6 +13,7 @@ import uuid
 from ctypes import POINTER, byref, c_void_p, wintypes
 
 log = logging.getLogger("TFR")
+APP_ID = "RazDahan.TFR"
 
 
 # =========================

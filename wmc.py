@@ -229,9 +229,14 @@ def _run_elevated(program, parameters, timeout_s=120):
         raise WmcError("Could not ask Windows for admin rights", str(ctypes.WinError(error)))
 
     try:
-        kernel32.WaitForSingleObject(info.hProcess, timeout_s * 1000)
+        status = kernel32.WaitForSingleObject(info.hProcess, timeout_s * 1000)
+        if status == 258:
+            raise WmcError("WinMemoryCleaner task setup timed out")
+        if status != 0:
+            raise WmcError("Could not wait for task setup", str(ctypes.WinError(ctypes.get_last_error())))
         exit_code = wintypes.DWORD()
-        kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(exit_code))
+        if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(exit_code)):
+            raise WmcError("Could not read task setup result", str(ctypes.WinError(ctypes.get_last_error())))
         return exit_code.value
     finally:
         kernel32.CloseHandle(info.hProcess)

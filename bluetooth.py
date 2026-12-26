@@ -200,6 +200,7 @@ class _Session:
         self.radio_on = False
         self.watcher = None
         self.watcher_tokens = {}
+        self.asleep = False
         self.watcher_failed = False
         self.devices = {}               # Device id -> connected (True, False or None: unknown)
         self.devices_known = False      # The watcher has listed every paired device
@@ -227,6 +228,8 @@ class AutoOff:
         self.root = root
         self.call_in_ui = call_in_ui
         self.timeout_minutes = None
+        self._retry = None
+        self._failures = 0
         self._rt = None             # Windows Runtime classes, once loaded
         self._session = None        # Set while the feature is on
         self._countdown = None      # Set while counting down (and during the last checks)
@@ -241,6 +244,7 @@ class AutoOff:
 
         try:
             if enabled and self._session is None:
+                self._failures = 0
                 self._start()
             elif not enabled and self._session is not None:
                 self._stop("turned off in the settings")
@@ -261,6 +265,29 @@ class AutoOff:
 
     # ---------- Start / stop ----------
 
+    def _recover(self, session):
+        """Two delayed attempts per enable or wake. No periodic polling."""
+        delays = (5000, 30000)
+        if (session is not self._session or session.asleep or self._retry is not None
+                or self._failures >= len(delays) or session.denied):
+            return
+
+        def restart():
+            self._retry = None
+            if session is self._session and not session.asleep and not session.denied:
+                self._stop("retrying Bluetooth initialization")
+                self._start()
+
+        delay = delays[self._failures]
+        self._failures += 1
+        log.info("Bluetooth Auto-Off: retrying in %d seconds", delay // 1000)
+        self._retry = self.root.after(delay, restart)
+
+    def _cancel_retry(self):
+        if self._retry is not None:
+            self.root.after_cancel(self._retry)
+            self._retry = None
+
     def _start(self):
         try:
             if self._rt is None:
@@ -280,10 +307,11 @@ class AutoOff:
             # A countdown that ends late after sleep still starts over (LATE_LIMIT_S)
             log.warning("Bluetooth Auto-Off: sleep and wake will not be noticed: %s", e)
 
-        self._when_done(session, self._rt.Radio.get_radios_async(),
+        self._when_done(session, self._rt.Radio.get_radios_async,
                         lambda radios, error: self._on_radios(session, radios, error))
 
     def _stop(self, reason):
+        self._cancel_retry()
         session, self._session = self._session, None
         if self._countdown is not None:
             self._cancel_countdown(reason)
@@ -294,10 +322,16 @@ class AutoOff:
         if session.radio_token is not None:
             try:
                 session.radio.remove_state_changed(session.radio_token)
-            except OSError:
+            except (OSError, RuntimeError):
                 log.warning("Bluetooth Auto-Off: could not unsubscribe from the radio",
                             exc_info=True)
         session.radio = session.radio_token = session.power = None
+        for operation in list(session.pending.values()):
+            try:
+                operation.cancel()
+            except (AttributeError, OSError, RuntimeError):
+                # Some WinRT operations may already be completed.
+                pass
         session.pending.clear()
 
     # ---------- Windows: radio ----------
@@ -305,17 +339,24 @@ class AutoOff:
     def _on_radios(self, session, radios, error):
         if error is not None:
             log.error("Bluetooth Auto-Off: could not read the radios, Bluetooth stays on: %s", error)
+            self._recover(session)
             return
 
         rt = self._rt
         radio = next((r for r in radios if r.kind == rt.RadioKind.BLUETOOTH), None)
         if radio is None:
             log.warning("Bluetooth Auto-Off: this computer has no Bluetooth radio")
+            self._recover(session)
             return
 
         session.radio = radio
-        session.radio_token = radio.add_state_changed(
-            functools.partial(self._radio_event, session))
+        try:
+            session.radio_token = radio.add_state_changed(
+                functools.partial(self._radio_event, session))
+        except (OSError, RuntimeError):
+            log.exception("Bluetooth Auto-Off: could not subscribe to radio changes")
+            self._recover(session)
+            return
         self._read_radio(session)
         self._start_watcher(session)
 
@@ -324,7 +365,7 @@ class AutoOff:
         self._post(session, self._on_radio_changed, session)
 
     def _on_radio_changed(self, session):
-        if self._read_radio(session):
+        if not session.asleep and self._read_radio(session):
             # Windows stopped the device watcher earlier: try again on a real change
             if session.watcher_failed:
                 self._start_watcher(session)
@@ -340,6 +381,7 @@ class AutoOff:
         except OSError as e:
             log.warning("Bluetooth Auto-Off: could not read the Bluetooth state: %s", e)
             on = False
+            self._recover(session)
 
         changed = on != session.radio_on
         session.radio_on = on
@@ -358,20 +400,25 @@ class AutoOff:
             watcher = rt.DeviceInformation.create_watcher(
                 PAIRED_DEVICES, [IS_CONNECTED], rt.DeviceInformationKind.ASSOCIATION_ENDPOINT)
             session.watcher = watcher
-            session.watcher_tokens = {
-                "added": watcher.add_added(functools.partial(self._device_added, session)),
-                "updated": watcher.add_updated(functools.partial(self._device_updated, session)),
-                "removed": watcher.add_removed(functools.partial(self._device_removed, session)),
-                "enumeration_completed": watcher.add_enumeration_completed(
-                    functools.partial(self._devices_listed, session)),
-                "stopped": watcher.add_stopped(functools.partial(self._watcher_stopped, session)),
-            }
+            # Record each subscription before attempting the next. Use the
+            # token dictionary as a generation marker for queued callbacks.
+            tokens = session.watcher_tokens
+            for event, callback in (
+                ("added", self._device_added),
+                ("updated", self._device_updated),
+                ("removed", self._device_removed),
+                ("enumeration_completed", self._devices_listed),
+                ("stopped", self._watcher_stopped),
+            ):
+                subscribe = getattr(watcher, "add_" + event)
+                tokens[event] = subscribe(functools.partial(callback, session, tokens))
             watcher.start()
-        except OSError as e:
+        except (OSError, RuntimeError) as e:
             log.error("Bluetooth Auto-Off: could not watch device connections, "
                       "Bluetooth stays on: %s", e)
             self._stop_watcher(session)
             session.watcher_failed = True
+            self._recover(session)
 
     def _stop_watcher(self, session):
         watcher, session.watcher = session.watcher, None
@@ -379,40 +426,48 @@ class AutoOff:
         if watcher is None:
             return
 
-        try:
-            # Unsubscribe first: a "stopped" event then means Windows stopped it
-            for event, token in tokens.items():
+        for event, token in tokens.items():
+            try:
                 getattr(watcher, "remove_" + event)(token)
+            except (OSError, RuntimeError):
+                log.exception("Bluetooth Auto-Off: could not unsubscribe %s", event)
 
+        try:
             running = (self._rt.DeviceWatcherStatus.STARTED,
                        self._rt.DeviceWatcherStatus.ENUMERATION_COMPLETED)
             if watcher.status in running:
                 watcher.stop()
-        except OSError:
+        except (OSError, RuntimeError):
             log.warning("Bluetooth Auto-Off: could not stop the device watcher", exc_info=True)
 
-    @_from_windows
-    def _device_added(self, session, _watcher, device):
-        self._post(session, self._on_device, session, device.id,
-                   _read_connected(device.properties))
+    def _post_device(self, session, tokens, callback, *args):
+        def deliver():
+            if tokens is session.watcher_tokens and not session.asleep:
+                callback(*args)
+        self._post(session, deliver)
 
     @_from_windows
-    def _device_updated(self, session, _watcher, update):
+    def _device_added(self, session, tokens, _watcher, device):
+        self._post_device(session, tokens, self._on_device, session, device.id,
+                          _read_connected(device.properties))
+
+    @_from_windows
+    def _device_updated(self, session, tokens, _watcher, update):
         if IS_CONNECTED in update.properties:
-            self._post(session, self._on_device, session, update.id,
-                       _read_connected(update.properties))
+            self._post_device(session, tokens, self._on_device, session, update.id,
+                              _read_connected(update.properties))
 
     @_from_windows
-    def _device_removed(self, session, _watcher, update):
-        self._post(session, self._on_device_removed, session, update.id)
+    def _device_removed(self, session, tokens, _watcher, update):
+        self._post_device(session, tokens, self._on_device_removed, session, update.id)
 
     @_from_windows
-    def _devices_listed(self, session, _watcher, _args):
-        self._post(session, self._on_devices_listed, session)
+    def _devices_listed(self, session, tokens, _watcher, _args):
+        self._post_device(session, tokens, self._on_devices_listed, session)
 
     @_from_windows
-    def _watcher_stopped(self, session, _watcher, _args):
-        self._post(session, self._on_watcher_stopped, session)
+    def _watcher_stopped(self, session, tokens, _watcher, _args):
+        self._post_device(session, tokens, self._on_watcher_stopped, session)
 
     def _on_device(self, session, device_id, connected):
         if device_id in session.devices and session.devices[device_id] == connected:
@@ -430,6 +485,8 @@ class AutoOff:
 
     def _on_devices_listed(self, session):
         session.devices_known = True
+        if session.radio_on:
+            self._cancel_retry()
         connected = sum(1 for state in session.devices.values() if state is not False)
         log.info("Bluetooth Auto-Off: %d paired devices, %d connected",
                  len(session.devices), connected)
@@ -438,30 +495,35 @@ class AutoOff:
     def _on_watcher_stopped(self, session):
         session.devices_known = False
         session.watcher_failed = True
-        log.warning("Bluetooth Auto-Off: Windows stopped reporting device connections. "
-                    "Bluetooth stays on until it is turned off and on, or the computer wakes.")
+        self._stop_watcher(session)
+        log.warning("Bluetooth Auto-Off: Windows stopped reporting device connections")
+        self._recover(session)
         self._evaluate()
 
     # ---------- Sleep and wake ----------
 
     def _on_sleep(self, session):
+        session.asleep = True
+        self._cancel_retry()
         if self._countdown is not None:
             self._cancel_countdown("the computer is going to sleep")
 
     def _on_wake(self, session):
-        if session.radio is None:
-            return
-        self._read_radio(session)
-        if session.watcher_failed:
-            self._start_watcher(session)
-        self._restart_countdown("the computer woke up")
+        # Refresh both the radio and the device snapshot. Pending callbacks
+        # from the pre-sleep session can no longer change the countdown.
+        denied = session.denied
+        self._stop("the computer woke up")
+        self._failures = 0
+        self._start()
+        if self._session is not None:
+            self._session.denied = denied
 
     # ---------- Countdown ----------
 
     def _evaluate(self):
         """Start or cancel the countdown to match what is known now."""
         session = self._session
-        if session is None or session.switching_off:
+        if session is None or session.asleep or session.switching_off:
             return
 
         if session.denied:
@@ -513,7 +575,7 @@ class AutoOff:
         rt, session = self._rt, self._session
         self._when_done(
             session,
-            rt.DeviceInformation.find_all_async(
+            lambda: rt.DeviceInformation.find_all_async(
                 PAIRED_DEVICES, [IS_CONNECTED], rt.DeviceInformationKind.ASSOCIATION_ENDPOINT),
             lambda devices, error: self._on_last_check(countdown, devices, error))
 
@@ -541,7 +603,7 @@ class AutoOff:
             self._evaluate()
             return
 
-        self._when_done(session, self._rt.Radio.request_access_async(),
+        self._when_done(session, self._rt.Radio.request_access_async,
                         lambda access, error: self._on_access(countdown, access, error))
 
     def _on_access(self, countdown, access, error):
@@ -558,7 +620,7 @@ class AutoOff:
             return
 
         session.switching_off = True
-        self._when_done(session, session.radio.set_state_async(rt.RadioState.OFF),
+        self._when_done(session, lambda: session.radio.set_state_async(rt.RadioState.OFF),
                         lambda result, error: self._on_switched(session, result, error))
 
     def _on_switched(self, session, result, error):
@@ -581,13 +643,22 @@ class AutoOff:
     def _post(self, session, func, *args):
         """From any thread: run func(*args) on the tkinter thread, unless the
         feature was turned off (or on again) since."""
+        if session is not self._session:
+            return
+
         def run():
             if session is self._session:
                 _guarded(func, *args)
         self.call_in_ui(run)
 
-    def _when_done(self, session, operation, on_done):
+    def _when_done(self, session, begin, on_done):
         """Call on_done(result, error) on the tkinter thread when an async Windows call ends."""
+        # Starting a WinRT operation can fail synchronously too.
+        try:
+            operation = begin()
+        except Exception as error:
+            on_done(None, error)
+            return
         key = id(operation)
         session.pending[key] = operation
 
@@ -603,4 +674,7 @@ class AutoOff:
             session.pending.pop(key, None)
             on_done(result, error)
 
-        operation.completed = completed
+        try:
+            operation.completed = completed
+        except Exception as error:
+            finish(None, error)

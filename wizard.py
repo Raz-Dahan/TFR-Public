@@ -1,7 +1,7 @@
 """TFR's setup window: install, change the choices, update or uninstall.
 
-TFR opens it instead of the tray icon when started from outside the Startup
-folder (TFR-Wizard.exe as downloaded, or a newer version), with --setup
+TFR opens it instead of the tray icon when started from outside its installation
+directory (TFR-Wizard.exe as downloaded, or a newer version), with --setup
 (Settings > Run setup again) or with --uninstall (Settings > Uninstall TFR).
 Setup decides what TFR includes; the panel's settings only show or hide that. It looks
 like the flyout: colors from the Windows mode, sharp at any display scale.
@@ -20,6 +20,7 @@ import threading
 import tkinter as tk
 import tkinter.filedialog as filedialog
 import tkinter.font as tkfont
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -45,6 +46,11 @@ DASH = chr(0xE738)
 GLOBE = chr(0xE774)
 FOLDER = chr(0xE8B7)
 REFRESH = chr(0xE72C)
+
+# Own library handle, so these declarations do not clash with pystray's
+dwmapi = ctypes.WinDLL("dwmapi")
+dwmapi.DwmSetWindowAttribute.argtypes = (
+    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
 
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_CAPTION_COLOR = 35
@@ -251,8 +257,8 @@ class Wizard:
         """A title bar in the window's own colors (Windows 11; ignored on Windows 10)."""
         def set_attribute(attribute, value):
             value = ctypes.c_int(value)
-            flyout.dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value),
-                                                ctypes.sizeof(value))
+            dwmapi.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(value),
+                                         ctypes.sizeof(value))
 
         def colorref(color):
             r, g, b = (int(color[i:i + 2], 16) for i in (1, 3, 5))
@@ -267,8 +273,11 @@ class Wizard:
         config = self.config
         self.installed_copy = installer.is_installed_copy()
         self.installed_version = None
-        if not self.installed_copy and installer.INSTALLED_EXE.exists():
-            self.installed_version = installer.file_version(installer.INSTALLED_EXE) or "?"
+        existing = installer.existing_install()
+        self.start_with_windows = installer.STARTUP_LINK.exists() or installer.LEGACY_EXE.exists()
+        self.startup_warning = ""
+        if not self.installed_copy and existing:
+            self.installed_version = installer.file_version(existing) or "?"
         # A newer (or other) TFR.exe started while one is installed: offer a plain update
         self.offer_update = self.installed_version is not None and self.has_config
 
@@ -385,7 +394,8 @@ class Wizard:
                     f"with TFR {self.version} and keeps your settings.")
         else:
             text = f"TFR is installed. This replaces it with TFR {self.version} and keeps your settings."
-        self._header("Update TFR", text)
+        y = self._header("Update TFR", text)
+        self._startup_choice(y)
         self._footer(("Update", lambda: self._start_steps("update", save=False)),
                      ("Change settings", self._next))
 
@@ -488,6 +498,15 @@ class Wizard:
 
         self._footer(("Next", self._next), ("Back", self._back))
 
+    def _startup_choice(self, y):
+        if installer.is_frozen():
+            def toggle():
+                self.start_with_windows = not self.start_with_windows
+                self._show(self.page)
+            self._check_row(y, "Start TFR when I sign in",
+                            "Add a shortcut to my Windows Startup folder.",
+                            self.start_with_windows, toggle)
+
     def _draw_ready(self):
         kind = self._setup_kind()
         title = {"install": "Ready to install", "update": "Ready to update",
@@ -497,13 +516,14 @@ class Wizard:
         for line in self._summary():
             y = self._summary_line(y, line)
 
+        self._startup_choice(y)
         label = {"install": "Install", "update": "Update", "save": "Save"}[kind]
         self._footer((label, lambda: self._start_steps(kind)), ("Back", self._back))
 
     def _draw_uninstall(self):
         px = self._px
         y = self._header("Uninstall TFR", "This removes from this computer:")
-        lines = ["TFR, from the Startup folder", "Its settings and log",
+        lines = ["TFR and its Startup shortcut", "Its settings and log",
                  "Its Start menu shortcut"]
         if self.task_exists:
             lines.append("The WinMemoryCleaner task (Windows asks for approval)")
@@ -564,10 +584,12 @@ class Wizard:
             self._footer(("Close", self._close))
             return
 
-        if kind == "save":
+        if self.startup_warning:
+            self._header("TFR is running", self.startup_warning)
+        elif kind == "save":
             self._header("Saved", "TFR started again with your choices.")
         else:
-            text = ("TFR runs now and starts with Windows. Its number is next to the clock; "
+            text = ("TFR is running. Its number is next to the clock; "
                     "click it to open the panel.\n\nDon't see it? Click ^ next to the clock "
                     "and drag TFR to the taskbar.")
             if installer.is_frozen() and not self.installed_copy:
@@ -654,7 +676,7 @@ class Wizard:
     def _setup_kind(self):
         if self.installed_copy or not installer.is_frozen():
             return "save"
-        return "update" if installer.INSTALLED_EXE.exists() else "install"
+        return "update" if installer.existing_install() else "install"
 
     def _final_config(self):
         """config.json as chosen in setup.
@@ -714,8 +736,6 @@ class Wizard:
         if "bluetooth_auto_off" in included:
             minutes = self.config["bluetooth_idle_timeout"]
             lines.append(f"Turn Bluetooth off after {duration_label(minutes)} with nothing connected")
-        if self._setup_kind() != "save":
-            lines.append("Start with Windows (from the Startup folder)")
         return lines
 
     # =========================
@@ -741,8 +761,10 @@ class Wizard:
         if installer.tfr_is_running():
             steps.append(_Step("Close the TFR that runs now", installer.close_running_tfr))
         if installer.is_frozen() and not self.installed_copy:
-            steps.append(_Step("Copy TFR to the Startup folder", installer.copy_to_startup))
+            steps.append(_Step("Install TFR for this account", installer.install_exe))
         steps.append(_Step("Start TFR", self._start_tfr))
+        if installer.is_frozen():
+            steps.append(_Step("Apply sign-in preference", self._apply_startup))
         return steps
 
     def _uninstall_steps(self):
@@ -756,7 +778,7 @@ class Wizard:
             steps.append(_Step("Remove files setup downloaded",
                                lambda: installer.remove_folder(installer.LOCAL_DIR)))
         steps.append(_Step("Remove settings and log", self._remove_settings))
-        steps.append(_Step("Remove TFR from the Startup folder", installer.remove_installed_exe))
+        steps.append(_Step("Remove TFR and its Startup shortcut", installer.remove_installed_exe))
         return steps
 
     def _download_wmc(self):
@@ -768,6 +790,14 @@ class Wizard:
 
     def _start_tfr(self):
         installer.start_and_wait(exe=installer.INSTALLED_EXE if installer.is_frozen() else None)
+
+    def _apply_startup(self):
+        try:
+            installer.configure_startup(self.start_with_windows, app_identity.APP_ID)
+        except OSError:
+            log.exception("Could not apply Startup preference")
+            self.startup_warning = ("Windows could not update Startup. Check shell:startup "
+                                    "for an older TFR.exe. You can start TFR from Start.")
 
     def _remove_task(self):
         try:

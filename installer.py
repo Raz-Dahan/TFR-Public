@@ -1,10 +1,6 @@
 """Install, update and remove TFR, and what setup finds out about this computer.
 
-TFR installs itself. Started from anywhere but the Startup folder (as
-TFR-Wizard.exe, the release download), it opens setup (wizard.py), which
-copies the .exe into the Startup folder as TFR.exe, so Windows starts it at
-every sign-in, and starts it from there. Opening a newer TFR-Wizard.exe the
-same way updates it.
+The wizard installs TFR per user, with an optional Startup shortcut.
 
 Nothing here needs admin rights. Downloads go through curl.exe, which comes
 with Windows 10 and 11 (TFR is built without Python's SSL module).
@@ -26,6 +22,7 @@ from pathlib import Path
 
 import psutil
 
+import app_identity
 import wmc
 
 
@@ -47,7 +44,9 @@ def _folder(variable):
 
 
 STARTUP_DIR = _folder("APPDATA") / r"Microsoft\Windows\Start Menu\Programs\Startup"
-INSTALLED_EXE = STARTUP_DIR / "TFR.exe"
+LEGACY_EXE = STARTUP_DIR / "TFR.exe"
+STARTUP_LINK = STARTUP_DIR / "TFR.lnk"
+INSTALLED_EXE = _folder("LOCALAPPDATA") / "Programs" / "TFR" / "TFR.exe"
 
 # Files setup downloads or stages (settings and the log are in %APPDATA%\TFR)
 LOCAL_DIR = _folder("LOCALAPPDATA") / "TFR"
@@ -145,7 +144,7 @@ def is_frozen():
 
 
 def is_installed_copy():
-    """True when this is the TFR.exe in the Startup folder."""
+    """True for the installed tray application."""
     return is_frozen() and _same_file(sys.executable, INSTALLED_EXE)
 
 
@@ -207,6 +206,8 @@ def claim(name):
     """Create a named mutex. False if another program already holds it."""
     ctypes.set_last_error(0)
     handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         kernel32.CloseHandle(handle)    # Else it would stay held after the other one exits
         return False
@@ -300,8 +301,10 @@ def close_running_tfr(timeout=10):
 
     me = psutil.Process()
     ours = {me.pid, me.ppid()}  # TFR.exe runs as two processes; the other one is ours
-    others = [p for p in psutil.process_iter(["name"])
-              if (p.info["name"] or "").lower() == PROCESS_NAME and p.pid not in ours]
+    others = [p for p in psutil.process_iter(["name", "exe"])
+              if (p.info["name"] or "").lower() == PROCESS_NAME and p.pid not in ours
+              and p.info["exe"] and any(_same_file(p.info["exe"], path)
+                                        for path in (INSTALLED_EXE, LEGACY_EXE))]
     for process in others:
         try:
             process.terminate()
@@ -457,35 +460,44 @@ def _download_wmc(dest):
 # Install
 # =========================
 
-def copy_to_startup(source=None):
-    """Put this .exe in the Startup folder as TFR.exe (replacing an older one)."""
-    source = Path(source or sys.executable)
-    STARTUP_DIR.mkdir(parents=True, exist_ok=True)
-    LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+def existing_install():
+    for candidate in (INSTALLED_EXE, LEGACY_EXE):
+        if candidate.is_file():
+            return candidate
+    return None
 
-    # Copied next to the downloads first: Windows opens every file in the
-    # Startup folder at sign-in, so a half-copied file must not end up there
-    staged = LOCAL_DIR / "TFR.exe.new"
-    with open(source, "rb") as src, open(staged, "wb") as dst:
-        shutil.copyfileobj(src, dst, 1 << 20)
 
-    # A TFR that just closed (or an antivirus scan) may hold the old file a moment
-    deadline = time.monotonic() + 15
-    while True:
-        try:
-            os.replace(staged, INSTALLED_EXE)
-            break
-        except PermissionError as e:
-            if time.monotonic() > deadline:
-                raise InstallError("Could not replace TFR in the Startup folder", str(e)) from e
-            time.sleep(0.25)
-        except OSError as e:
-            if getattr(e, "winerror", None) != 17:   # Not on the same drive
-                raise
-            shutil.copyfile(staged, INSTALLED_EXE)
-            staged.unlink()
-            break
-    log.info("Copied TFR to %s", INSTALLED_EXE)
+def install_exe(source=None):
+    """Stage beside the destination so replacing an older version is atomic."""
+    INSTALLED_EXE.parent.mkdir(parents=True, exist_ok=True)
+    staged = INSTALLED_EXE.with_suffix(".exe.new")
+    try:
+        shutil.copyfile(source or sys.executable, staged)
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                os.replace(staged, INSTALLED_EXE)
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+    except OSError as error:
+        raise InstallError("Could not install TFR", str(error)) from error
+    finally:
+        staged.unlink(missing_ok=True)
+    log.info("Installed TFR at %s", INSTALLED_EXE)
+
+
+def configure_startup(enabled, app_id):
+    """Migrate the old installation only after the new app starts."""
+    if enabled:
+        if not STARTUP_LINK.exists():
+            STARTUP_DIR.mkdir(parents=True, exist_ok=True)
+            app_identity.create_shortcut(str(STARTUP_LINK), str(INSTALLED_EXE), app_id)
+    else:
+        STARTUP_LINK.unlink(missing_ok=True)
+    LEGACY_EXE.unlink(missing_ok=True)
 
 
 def start_and_wait(timeout=60, exe=None):
@@ -532,13 +544,15 @@ def delete_after_exit(path):
               "if (-not (Test-Path -LiteralPath $p)) { break } }")
     subprocess.Popen(
         ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
-         "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-Command", script],
+         "-WindowStyle", "Hidden", "-Command", script],
         close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def remove_installed_exe():
-    """Take TFR out of the Startup folder. Returns a note when it happens later."""
+    """Remove the installed program. Returns a note when it happens later."""
+    STARTUP_LINK.unlink(missing_ok=True)
+    LEGACY_EXE.unlink(missing_ok=True)
     if not INSTALLED_EXE.exists():
         return None
     if is_installed_copy():
@@ -547,5 +561,5 @@ def remove_installed_exe():
     try:
         INSTALLED_EXE.unlink()
     except OSError as e:
-        raise InstallError("Could not remove TFR from the Startup folder", str(e)) from e
+        raise InstallError("Could not remove TFR", str(e)) from e
     return None

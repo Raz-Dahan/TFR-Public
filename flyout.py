@@ -3,12 +3,14 @@
 One window with two views:
 - main: RAM usage, the feature rows, and a bar with Settings and Exit
 - settings: text and panel color (black or white), which features to show,
-  Bluetooth Auto-Off, and setup (run it again, or uninstall)
+  and Bluetooth Auto-Off
 
-It draws sharp at any display scale and closes on Esc or when you click
-somewhere else.
+It opens centered over the TFR icon and slides in from behind the taskbar,
+like Windows 11's own taskbar flyouts, with a subtle shadow (shadow.py). It draws
+sharp at any display scale and closes on Esc or when you click somewhere else.
 """
 
+import _tkinter
 import ctypes
 import dataclasses
 import logging
@@ -23,6 +25,7 @@ from typing import Callable, Optional
 from PIL import Image, ImageDraw, ImageTk
 
 import bluetooth
+import shadow
 
 
 log = logging.getLogger("TFR")
@@ -35,14 +38,14 @@ log = logging.getLogger("TFR")
 # Own library handles, so these declarations do not clash with pystray's
 user32 = ctypes.WinDLL("user32")
 shcore = ctypes.WinDLL("shcore")
-dwmapi = ctypes.WinDLL("dwmapi")
+shell32 = ctypes.WinDLL("shell32")
 
 MONITOR_DEFAULTTONEAREST = 2
 MDT_EFFECTIVE_DPI = 0
-DWMWA_WINDOW_CORNER_PREFERENCE = 33
-DWMWA_BORDER_COLOR = 34
-DWMWCP_ROUND = 2
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+ABM_GETTASKBARPOS = 5
+# The taskbar's side of the screen
+ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM = 0, 1, 2, 3
 
 
 class MONITORINFO(ctypes.Structure):
@@ -54,9 +57,44 @@ class MONITORINFO(ctypes.Structure):
     ]
 
 
+class APPBARDATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uCallbackMessage", wintypes.UINT),
+        ("uEdge", wintypes.UINT),
+        ("rc", wintypes.RECT),
+        ("lParam", wintypes.LPARAM),
+    ]
+
+
+class GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("hWnd", wintypes.HWND),
+        ("uID", wintypes.UINT),
+        ("guidItem", GUID),
+    ]
+
+
+user32.FindWindowExW.argtypes = (
+    wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+user32.FindWindowExW.restype = wintypes.HWND
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
 user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
 user32.MonitorFromPoint.restype = wintypes.HMONITOR
+user32.MonitorFromRect.argtypes = (ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
+user32.MonitorFromRect.restype = wintypes.HMONITOR
 user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
@@ -64,8 +102,11 @@ user32.SetProcessDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
 shcore.GetDpiForMonitor.argtypes = (
     wintypes.HMONITOR, ctypes.c_int,
     ctypes.POINTER(wintypes.UINT), ctypes.POINTER(wintypes.UINT))
-dwmapi.DwmSetWindowAttribute.argtypes = (
-    wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+shell32.SHAppBarMessage.argtypes = (wintypes.DWORD, ctypes.POINTER(APPBARDATA))
+shell32.SHAppBarMessage.restype = ctypes.c_size_t
+shell32.Shell_NotifyIconGetRect.argtypes = (
+    ctypes.POINTER(NOTIFYICONIDENTIFIER), ctypes.POINTER(wintypes.RECT))
+shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
 
 
 def enable_dpi_awareness():
@@ -100,16 +141,44 @@ def monitor_at_cursor():
     return cursor, info.rcMonitor, info.rcWork, _monitor_dpi(monitor)
 
 
-def _style_window(hwnd, border_color):
-    """Windows 11 rounded corners and a border in the theme color (ignored on Windows 10)."""
-    corner = ctypes.c_int(DWMWCP_ROUND)
-    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
-                                 ctypes.byref(corner), ctypes.sizeof(corner))
+def _as_tuple(rect):
+    return rect.left, rect.top, rect.right, rect.bottom
 
-    r, g, b = (int(border_color[i:i + 2], 16) for i in (1, 3, 5))
-    colorref = wintypes.DWORD(r | g << 8 | b << 16)
-    dwmapi.DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
-                                 ctypes.byref(colorref), ctypes.sizeof(colorref))
+
+def _monitor_info(monitor):
+    """(whole screen, work area, DPI) of a monitor; the rectangles as (left, top, right, bottom)."""
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(MONITORINFO)
+    user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+    return _as_tuple(info.rcMonitor), _as_tuple(info.rcWork), _monitor_dpi(monitor)
+
+
+def taskbar_position():
+    """The main taskbar: (side of the screen, rectangle), or None without a taskbar.
+
+    The rectangle is where the taskbar sits when shown, also while it is
+    auto-hidden.
+    """
+    data = APPBARDATA()
+    data.cbSize = ctypes.sizeof(APPBARDATA)
+    if not shell32.SHAppBarMessage(ABM_GETTASKBARPOS, ctypes.byref(data)):
+        return None
+    return data.uEdge, _as_tuple(data.rc)
+
+
+def notify_icon_rect(hwnd, uid=0):
+    """Where a tray icon is on the screen (left, top, right, bottom), or None.
+
+    hwnd, uid: the window and number the icon was added with.
+    """
+    icon = NOTIFYICONIDENTIFIER()
+    icon.cbSize = ctypes.sizeof(NOTIFYICONIDENTIFIER)
+    icon.hWnd = hwnd
+    icon.uID = uid
+    rect = wintypes.RECT()
+    if shell32.Shell_NotifyIconGetRect(ctypes.byref(icon), ctypes.byref(rect)) != 0:
+        return None
+    return _as_tuple(rect)
 
 
 # =========================
@@ -128,17 +197,34 @@ class Theme:
     border: str
     accent: str
     disabled: str   # Text of a control that is turned off
+    shadow: float   # Strength of the shadow (1 = as in Windows' dark mode)
 
 
-DARK = Theme(
-    background="#202020", text="#FFFFFF", secondary="#9D9D9D",
-    hover="#2D2D2D", pressed="#292929", track="#3A3A3A",
-    divider="#333333", border="#3A3A3A", accent="#4CC2FF", disabled="#717171")
+def _mix(base, color, amount):
+    """How color looks laid over base at a strength from 0 to 1, as "#RRGGBB"."""
+    def channels(c):
+        return (int(c[i:i + 2], 16) for i in (1, 3, 5))
 
-LIGHT = Theme(
-    background="#F9F9F9", text="#1A1A1A", secondary="#616161",
-    hover="#EDEDED", pressed="#F2F2F2", track="#D9D9D9",
-    divider="#E5E5E5", border="#DEDEDE", accent="#005FB8", disabled="#9F9F9F")
+    return "#" + "".join(f"{round(b + (c - b) * amount):02X}"
+                         for b, c in zip(channels(base), channels(color)))
+
+
+def _theme(background, text, accent, shadow_strength, grays):
+    """A theme whose grays are the text color laid over the background, at the
+    strengths in grays, so they always suit the panel and text colors."""
+    return Theme(background=background, text=text, accent=accent, shadow=shadow_strength,
+                 **{name: _mix(background, text, amount) for name, amount in grays.items()})
+
+
+# The black panel is the color of Windows 11's dark taskbar, with its white text
+DARK = _theme("#242424", "#FFFFFF", "#4CC2FF", 1.0, {
+    "secondary": 0.76, "hover": 0.058, "pressed": 0.04, "track": 0.117,
+    "divider": 0.085, "border": 0.20, "disabled": 0.363})
+
+# Shadows are lighter in light mode, as in Windows' own design guidance
+LIGHT = _theme("#F9F9F9", "#1A1A1A", "#005FB8", 0.5, {
+    "secondary": 0.68, "hover": 0.054, "pressed": 0.031, "track": 0.143,
+    "divider": 0.09, "border": 0.121, "disabled": 0.404})
 
 # Fill of the color circles in the settings
 SWATCH_COLORS = {"black": "#000000", "white": "#FFFFFF"}
@@ -286,6 +372,9 @@ class Row:
     value: Optional[Callable[[], str]] = None   # Text on the right, e.g. "175%"
     closes: bool = True                         # Close the flyout when clicked
     key: Optional[str] = None                   # Feature id, for the settings checkboxes
+    # Icon button on the right instead of a value: (glyph, click).
+    # Clicking it closes the flyout.
+    button: Optional[tuple] = None
 
 
 @dataclass
@@ -296,6 +385,15 @@ class _Target:
     item: Optional[int] = None              # Image that changes with the mouse state
     images: tuple = (None, None, None)      # Normal, hover, pressed (normal None = hidden)
     reveal: tuple = ()                      # Items shown only on hover, like the "Exit" label
+
+
+@dataclass(frozen=True)
+class _Place:
+    """Where the flyout opens."""
+    edge: int                   # The taskbar's side of the screen (ABE_*)
+    area: tuple                 # The screen without the taskbar: left, top, right, bottom
+    scale: float                # Display scale (1.0 = 100%)
+    icon: Optional[tuple]       # Middle of the TFR icon (x, y), when it is on the taskbar
 
 
 class Flyout:
@@ -332,11 +430,10 @@ class Flyout:
     CHECK_FONT = 10
 
     REFRESH_MS = 1000
-    FOCUS_CHECK_MS = 250
-    REOPEN_GUARD_S = 0.5
+    TASKBAR_GAP = 11
 
     def __init__(self, root, rows, read_memory, get_setting, set_setting, on_exit,
-                 on_setup=None, on_uninstall=None):
+                 on_setup=None, on_uninstall=None, icon_rect=None):
         """rows: the feature rows. read_memory() -> (percent, used_gb, total_gb).
 
         get_setting(name) / set_setting(name, value) read and save "text_color"
@@ -348,6 +445,8 @@ class Flyout:
         settings offer only those.
         on_exit() quits TFR. on_setup() and on_uninstall() open the setup
         window; without them, the settings leave those rows out.
+        icon_rect() -> where the TFR tray icon is on the screen (left, top,
+        right, bottom), or None; the flyout opens centered over it.
         """
         self.root = root
         self.rows = rows
@@ -357,14 +456,23 @@ class Flyout:
         self.on_exit = on_exit
         self.on_setup = on_setup
         self.on_uninstall = on_uninstall
+        self.icon_rect = icon_rect
 
         self.window = None
         self._canvas = None
         self._view = "main"
         self._hwnd = None
-        self._hidden_at = 0.0
+        self._shadow = None             # Edge and shadow (shadow.Shadow), under the window
+        self._place = None
+        self._rect = None               # The window on screen: x, y, width, height
+        self._frame = None
+        self._away = 0.0
+        self._closing = False
+        self._dismissed = 0.0
         self._timer = None
         self._focus_check = None
+        self._environment = 0
+        self._font_scale = self._highlight_style = None
         self._images = []
         self._bar_photo = None
         self._targets = []
@@ -376,7 +484,7 @@ class Flyout:
         def pick(*families):
             return next((f for f in families if f in available), "Segoe UI")
 
-        self._display_family = pick("Segoe UI Variable Display Light", "Segoe UI Light")
+        self._display_family = pick("Segoe UI Variable Display", "Segoe UI")
         self._text_family = pick("Segoe UI Variable Text", "Segoe UI")
         self._title_family = pick("Segoe UI Variable Text Semibold", "Segoe UI Semibold")
         self._icon_family = pick("Segoe Fluent Icons", "Segoe MDL2 Assets")
@@ -389,12 +497,17 @@ class Flyout:
     def view(self):
         return self._view
 
-    def toggle(self):
-        if self.window is not None:
+    def toggle(self, clicked=None):
+        # A tray click can deactivate us before its button-up arrives.
+        if clicked is not None and clicked - self._dismissed < 0.15:
+            return
+        if self._closing:
+            user32.SetForegroundWindow(self._hwnd)
+            self._canvas.focus_force()
+            self._animate(True)
+        elif self.is_open:
             self.hide()
-        # A click on the tray icon first takes focus away (which closes the
-        # flyout) and then toggles: don't reopen it right away.
-        elif time.monotonic() - self._hidden_at > self.REOPEN_GUARD_S:
+        else:
             self.show()
 
     # ---------- Open / close ----------
@@ -407,30 +520,182 @@ class Flyout:
             self._open(view)
         except Exception:
             log.exception("Could not open the flyout")
-            self.hide()
+            self.hide(animate=False)
 
-    def hide(self):
+    def hide(self, animate=True):
+        """Close the flyout; animate: slide it away behind the taskbar first."""
+        if self._closing and animate:
+            return
         self._close_dropdown(refocus=False)
-        for timer in (self._timer, self._focus_check):
+        if animate and self._shadow is not None and shadow.animations_enabled():
+            try:
+                if self._frame is not None:
+                    self._animate(False)
+                    return
+                if self._snapshot():
+                    self._shadow.show(self._place.area, self._hwnd)
+                    if shadow.cloak(self._hwnd, True):
+                        self._animate(False)
+                        return
+            except Exception:
+                log.exception("Could not slide the flyout out")
+        self._destroy()
+
+    def _destroy(self):
+        for timer in (self._timer, self._focus_check, self._frame):
             if timer is not None:
                 self.root.after_cancel(timer)
-        self._timer = self._focus_check = None
-
-        if self.window is not None:
-            window, self.window = self.window, None
+        self._timer = self._focus_check = self._frame = None
+        self._closing = False
+        self._away = 0.0
+        window, self.window = self.window, None
+        if window is not None:
             window.destroy()
-            self._hidden_at = time.monotonic()
-
-        self._canvas = None
-        self._hwnd = None
+        if self._shadow is not None:
+            self._shadow.close()
+            self._shadow = None
+        self._canvas = self._hwnd = self._bar_photo = None
         self._images = []
-        self._bar_photo = None
         self._targets = []
+        self._swallow_release = False
+
+    def _snapshot(self):
+        image = shadow.picture(self._hwnd, *self._rect[2:])
+        if image is None:
+            return False
+        self._draw_shadow(image)
+        return True
+
+    def _animate(self, opening):
+        """Reverse from the current offset without capturing a cloaked window."""
+        if self._frame is not None:
+            self.root.after_cancel(self._frame)
+        self._closing = not opening
+        start = time.perf_counter()
+        initial = self._away
+        end = 0.0 if opening else 1.0
+        seconds = shadow.OPEN_SECONDS if opening else shadow.CLOSE_SECONDS
+        ease = shadow.EASE_OUT if opening else shadow.EASE_IN
+        distance = self._slide_distance()
+
+        def step():
+            self._frame = None
+            try:
+                elapsed = time.perf_counter() - start
+                t = min(1.0, elapsed / (seconds * max(0.1, abs(end - initial))))
+                self._away = initial + (end - initial) * ease(t)
+                offset = tuple(round(d * self._away) for d in distance)
+                self._shadow.show(self._place.area, self._hwnd, offset)
+                if t < 1:
+                    self._frame = self.root.after(8, step)
+                elif opening:
+                    # The opaque live canvas covers the snapshot completely.
+                    shadow.cloak(self._hwnd, False)
+                    self._hover_under_pointer()
+                else:
+                    self._destroy()
+            except Exception:
+                log.exception("Flyout animation failed")
+                self._destroy()
+
+        step()
+
+    def _draw_shadow(self, picture=None):
+        theme = self._theme
+        self._shadow.draw(self._rect, self._scale, theme.background, theme.border,
+                          theme.shadow, picture)
+
+    def _draw_now(self):
+        """Let tkinter draw the window now. Only drawing events run: no timers,
+        so no other action (like a second click on the icon) starts in between."""
+        while self.root.tk.dooneevent(_tkinter.WINDOW_EVENTS | _tkinter.DONT_WAIT):
+            pass
+        self.window.update_idletasks()
+
+    def _locate(self):
+        """Which side the taskbar is on, and the screen without it. Taken from
+        the taskbar itself, not the screen's work area: with an auto-hiding
+        taskbar, the work area includes the taskbar's place."""
+        try:
+            rect = self.icon_rect() if self.icon_rect else None
+        except Exception:
+            log.exception("Could not find the tray icon")
+            rect = None
+        taskbar = taskbar_position()
+        # ABM_GETTASKBARPOS only describes the main taskbar. Prefer a
+        # secondary taskbar when the shell actually locates the icon on it.
+        if rect and (taskbar is None or not taskbar[1][0] <= rect[0] < taskbar[1][2]
+                     or rect[1] < taskbar[1][1]):
+            hwnd = None
+            while True:
+                hwnd = user32.FindWindowExW(None, hwnd, "Shell_SecondaryTrayWnd", None)
+                if not hwnd:
+                    break
+                bounds = wintypes.RECT()
+                if (user32.GetWindowRect(hwnd, ctypes.byref(bounds))
+                        and bounds.left <= rect[0] < bounds.right
+                        and bounds.top <= rect[1] < bounds.bottom):
+                    taskbar = ABE_BOTTOM, _as_tuple(bounds)
+                    break
+        if taskbar is None:
+            # No taskbar (Explorer is not running): the bottom of the screen with the mouse
+            cursor = wintypes.POINT()
+            user32.GetCursorPos(ctypes.byref(cursor))
+            _screen, work, dpi = _monitor_info(
+                user32.MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))
+            return _Place(ABE_BOTTOM, work, dpi / 96, None)
+
+        edge, bar = taskbar
+        monitor = user32.MonitorFromRect(ctypes.byref(wintypes.RECT(*bar)),
+                                         MONITOR_DEFAULTTONEAREST)
+        (left, top, right, bottom), _work, dpi = _monitor_info(monitor)
+        if edge not in (ABE_LEFT, ABE_TOP, ABE_RIGHT):
+            edge = ABE_BOTTOM
+        if edge == ABE_BOTTOM and bar[3] > bottom:
+            # A hidden secondary bar may be parked just below its monitor.
+            bar = (left, bottom - (bar[3] - bar[1]), right, bottom)
+        area = {ABE_BOTTOM: (left, top, right, bar[1]), ABE_TOP: (left, bar[3], right, bottom),
+                ABE_LEFT: (bar[2], top, right, bottom), ABE_RIGHT: (left, top, bar[0], bottom)}[edge]
+
+        return _Place(edge, area, dpi / 96, self._icon_middle(rect, edge, area, (left, top, right, bottom)))
+
+    @staticmethod
+    def _icon_middle(rect, edge, area, screen):
+        """Middle of the TFR icon (x, y), or None when it is not on the taskbar
+        (hidden with the other icons behind the ^ button)."""
+        if rect is None:
+            return None
+
+        x, y = (rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2
+        left, top, right, bottom = screen
+        # Past the area, on the taskbar's side. (An auto-hidden taskbar reports
+        # its icons where it hides, past the screen's edge.)
+        if edge == ABE_BOTTOM:
+            on_taskbar = left <= x < right and y >= area[3]
+        elif edge == ABE_TOP:
+            on_taskbar = left <= x < right and y < area[1]
+        elif edge == ABE_LEFT:
+            on_taskbar = top <= y < bottom and x < area[0]
+        else:
+            on_taskbar = top <= y < bottom and x >= area[2]
+        return (x, y) if on_taskbar else None
+
+    def _slide_distance(self):
+        """From the flyout's place to just behind the taskbar's edge: (dx, dy)."""
+        x, y, width, height = self._rect
+        left, top, right, bottom = self._place.area
+        return {ABE_BOTTOM: (0, bottom - y), ABE_TOP: (0, top - (y + height)),
+                ABE_LEFT: (left - (x + width), 0), ABE_RIGHT: (right - x, 0)}[self._place.edge]
+
+    def environment_changed(self):
+        """Called by the tray thread. Leave all Tk and display work to the UI."""
+        self._environment += 1
 
     def _open(self, view):
-        cursor, monitor, work, dpi = monitor_at_cursor()
-        self._anchor = (cursor, monitor, work)
-        self._scale = dpi / 96
+        self._located = self._environment
+        self._next_check = time.monotonic() + 30
+        self._place = self._locate()
+        self._scale = self._place.scale
         px = self._px
 
         window = self.window = tk.Toplevel(self.root)
@@ -438,31 +703,48 @@ class Flyout:
         window.overrideredirect(True)  # No title bar, no taskbar button
         window.attributes("-topmost", True)
 
-        self._fonts = {
-            "big": tkfont.Font(window, family=self._display_family, size=-px(self.NUMBER_FONT)),
-            "unit": tkfont.Font(window, family=self._display_family, size=-px(self.UNIT_FONT)),
-            "label": tkfont.Font(window, family=self._text_family, size=-px(self.LABEL_FONT)),
-            "title": tkfont.Font(window, family=self._title_family, size=-px(self.LABEL_FONT)),
-            "small": tkfont.Font(window, family=self._text_family, size=-px(self.SMALL_FONT)),
-            "icon": tkfont.Font(window, family=self._icon_family, size=-px(self.ICON_FONT)),
-            "check": tkfont.Font(window, family=self._icon_family, size=-px(self.CHECK_FONT)),
-        }
+        if self._font_scale != self._scale:
+            self._fonts = {
+                "big": tkfont.Font(self.root, family=self._display_family, size=-px(self.NUMBER_FONT)),
+                "unit": tkfont.Font(self.root, family=self._display_family, size=-px(self.UNIT_FONT)),
+                "label": tkfont.Font(self.root, family=self._text_family, size=-px(self.LABEL_FONT)),
+                "title": tkfont.Font(self.root, family=self._title_family, size=-px(self.LABEL_FONT)),
+                "small": tkfont.Font(self.root, family=self._text_family, size=-px(self.SMALL_FONT)),
+                "icon": tkfont.Font(self.root, family=self._icon_family, size=-px(self.ICON_FONT)),
+                "check": tkfont.Font(self.root, family=self._icon_family, size=-px(self.CHECK_FONT)),
+            }
+            self._font_scale = self._scale
 
         self._render(view)
         window.update_idletasks()
 
         self._hwnd = int(window.wm_frame(), 16)
-        _style_window(self._hwnd, self._theme.border)
+        shadow.cut_corners(self._hwnd, *self._rect[2:], self._scale)
+        sliding = shadow.animations_enabled()
+        cloaked = shadow.cloak(self._hwnd, True)
+        sliding = sliding and cloaked
         window.deiconify()
         user32.SetForegroundWindow(self._hwnd)
         self._canvas.focus_force()
 
+        self._shadow = shadow.Shadow()
+        if cloaked:
+            self._draw_now()
+        self._had_focus = user32.GetForegroundWindow() == self._hwnd
         window.bind("<Escape>", lambda e: self._close_dropdown() if self._dropdown else self.hide())
         window.bind("<FocusOut>", lambda e: self._schedule_focus_check())
-
-        self._had_focus = False
-        self._ticks = 0
-        self._timer = self.root.after(self.FOCUS_CHECK_MS, self._tick)
+        for key in ("Tab", "Shift-Tab", "Up", "Down", "Return", "space"):
+            window.bind(f"<{key}>", self._navigate)
+        self._timer = self.root.after(self.REFRESH_MS, self._tick)
+        if sliding and self._snapshot():
+            self._away = 1.0
+            self._animate(True)
+            return
+        self._draw_shadow()
+        self._shadow.show(self._place.area, self._hwnd)
+        if cloaked:
+            shadow.cloak(self._hwnd, False)
+        self._hover_under_pointer()
 
     # ---------- Drawing ----------
 
@@ -504,14 +786,15 @@ class Flyout:
         canvas.bind("<ButtonRelease-1>", self._on_release)
 
         # Hover and pressed backgrounds shared by the rows and by the icon buttons
-        row_size = (width - 2 * edge, px(self.ROW))
-        button_size = (px(self.ICON_BUTTON), px(self.ICON_BUTTON))
-        self._row_images = tuple(
-            self._photo(rounded_rect_image(*row_size, px(4), color, theme.background))
-            for color in (theme.hover, theme.pressed))
-        self._button_images = tuple(
-            self._photo(rounded_rect_image(*button_size, px(4), color, theme.background))
-            for color in (theme.hover, theme.pressed))
+        if self._highlight_style != (theme, self._scale):
+            def highlights(w, h):
+                return tuple(ImageTk.PhotoImage(
+                    rounded_rect_image(w, h, px(4), color, theme.background), master=self.root)
+                    for color in (theme.hover, theme.pressed))
+
+            self._row_images = highlights(width - 2 * edge, px(self.ROW))
+            self._button_images = highlights(px(self.ICON_BUTTON), px(self.ICON_BUTTON))
+            self._highlight_style = theme, self._scale
 
         if view == "settings":
             height = self._draw_settings(width)
@@ -519,16 +802,20 @@ class Flyout:
             height = self._draw_main(width)
         canvas.configure(height=height)
 
-        x, y = self._position(*self._anchor, width, height)
+        x, y = self._position(width, height)
+        self._rect = (x, y, width, height)
         self.window.geometry(f"{width}x{height}+{x}+{y}")
 
         if view == "main":
             self.refresh()
 
         if self._hwnd is not None:  # Switching views in an open window
-            _style_window(self._hwnd, theme.border)
             canvas.focus_set()
             self.window.update_idletasks()
+            shadow.cut_corners(self._hwnd, width, height, self._scale)
+            if self._shadow is not None:
+                self._draw_shadow()
+                self._shadow.show(self._place.area, self._hwnd)
             self._hover_under_pointer()
 
     def _draw_main(self, width):
@@ -556,6 +843,7 @@ class Flyout:
         self._bar_size = (width - 2 * side, px(self.BAR_HEIGHT))
         self._bar = canvas.create_image(side, bar_top, anchor="nw")
         self._shown_percent = None
+        self._shown_values = {}
         y = bar_top + px(self.BAR_HEIGHT) + px(self.LIST_GAP)
 
         # ----- Feature rows (the ones ticked in the settings) -----
@@ -575,6 +863,13 @@ class Flyout:
                 value = canvas.create_text(width - side, middle, anchor="e",
                                            font=fonts["small"], fill=theme.secondary)
                 self._row_values.append((row, value))
+            if row.button is not None:
+                # Added before the row, so a click on the button goes to it
+                glyph, click = row.button
+                center = width - side - fonts["icon"].measure(glyph) // 2
+                self._add_icon_button(center, middle, glyph, None, None,
+                                      lambda click=click: self._press_row_button(click),
+                                      color=theme.secondary)
 
             self._targets.append(_Target(
                 (edge, top, width - edge, bottom), lambda row=row: self._activate(row),
@@ -745,18 +1040,23 @@ class Flyout:
     def _draw_divider(self, y, width):
         side = self._px(self.SIDE)
         middle = y + self._px(self.DIVIDER_SPACE) // 2
-        self._canvas.create_line(side, middle, width - side, middle, fill=self._theme.divider)
+        self._canvas.create_line(side, middle, width - side, middle, fill=self._theme.divider,
+                                 width=max(1, self._px(1)))
         return y + self._px(self.DIVIDER_SPACE)
 
-    def _add_icon_button(self, center_x, middle, glyph, label, label_side, click):
-        """An icon with a square hover highlight; its label shows only on hover."""
+    def _add_icon_button(self, center_x, middle, glyph, label, label_side, click, color=None):
+        """An icon with a square hover highlight; its label (if any) shows only on hover.
+
+        color: of the icon; by default dim with a label, full text color without.
+        """
         px, canvas, theme, fonts = self._px, self._canvas, self._theme, self._fonts
         size = px(self.ICON_BUTTON)
         x0, y0 = center_x - size // 2, middle - size // 2
 
+        if color is None:
+            color = theme.secondary if label else theme.text
         highlight = canvas.create_image(x0, y0, anchor="nw", state="hidden")
-        canvas.create_text(center_x, middle, text=glyph, font=fonts["icon"],
-                           fill=theme.secondary if label else theme.text)
+        canvas.create_text(center_x, middle, text=glyph, font=fonts["icon"], fill=color)
 
         reveal = ()
         if label:
@@ -798,25 +1098,24 @@ class Flyout:
                 (x0, top, x1, top + size), lambda color=color: self._choose(key, color),
                 item, images))
 
-    def _position(self, cursor, monitor, work, width, height):
+    def _position(self, width, height):
+        """A margin away from the taskbar, centered over the TFR icon, and kept
+        a margin inside the screen. Without the icon on the taskbar: in the
+        corner by the end of the taskbar, where Quick Settings opens."""
         margin = self._px(self.SCREEN_MARGIN)
+        gap = self._px(self.TASKBAR_GAP)
+        left, top, right, bottom = self._place.area
+        edge, icon = self._place.edge, self._place.icon
 
-        if work.left > monitor.left:          # Taskbar on the left
-            x = work.left + margin
-        elif work.right < monitor.right:      # Taskbar on the right
-            x = work.right - width - margin
-        else:                                 # Centered on the click
-            x = cursor.x - width // 2
-        x = min(max(x, work.left + margin), work.right - width - margin)
+        if edge in (ABE_BOTTOM, ABE_TOP):
+            x = icon[0] - width // 2 if icon else right - margin - width
+            y = top + gap if edge == ABE_TOP else bottom - gap - height
+        else:
+            x = left + gap if edge == ABE_LEFT else right - gap - width
+            y = icon[1] - height // 2 if icon else bottom - margin - height
 
-        if work.bottom < monitor.bottom:      # Taskbar at the bottom
-            y = work.bottom - height - margin
-        elif work.top > monitor.top:          # Taskbar at the top
-            y = work.top + margin
-        else:                                 # Next to the click
-            y = cursor.y - height - margin
-        y = min(max(y, work.top + margin), work.bottom - height - margin)
-
+        x = max(min(x, right - gap - width), left + gap)
+        y = max(min(y, bottom - gap - height), top + gap)
         return x, y
 
     # ---------- Actions ----------
@@ -829,6 +1128,10 @@ class Flyout:
 
         if not row.closes:
             self.refresh()
+
+    def _press_row_button(self, click):
+        self.hide()
+        click()
 
     def _exit(self):
         self.hide()
@@ -880,7 +1183,7 @@ class Flyout:
 
     # ---------- Live values ----------
 
-    def refresh(self):
+    def refresh(self, *, rows=True):
         if self.window is None or self._view != "main":
             return
 
@@ -900,11 +1203,18 @@ class Flyout:
             canvas.itemconfigure(self._bar, image=self._bar_photo)
             self._shown_percent = percent
 
-        canvas.itemconfigure(self._amount, text=f"{used_gb:.1f} / {total_gb:.1f} GB")
+        def update(item, value):
+            if self._shown_values.get(item) != value:
+                canvas.itemconfigure(item, text=value)
+                self._shown_values[item] = value
 
+        update(self._amount, f"{used_gb:.1f} / {total_gb:.1f} GB")
+
+        if not rows:
+            return
         for row, item in self._row_values:
             try:
-                canvas.itemconfigure(item, text=row.value())
+                update(item, row.value())
             except Exception:
                 log.exception("Could not read the value for %s", row.label)
 
@@ -916,15 +1226,27 @@ class Flyout:
         if not self._check_focus():
             return
 
-        self._ticks += 1
-        if self._ticks * self.FOCUS_CHECK_MS >= self.REFRESH_MS:
-            self._ticks = 0
-            self.refresh()
-
-        self._timer = self.root.after(self.FOCUS_CHECK_MS, self._tick)
+        changed = self._located != self._environment or time.monotonic() >= self._next_check
+        if changed and not self._closing:
+            self._located = self._environment
+            self._next_check = time.monotonic() + 30
+            place = self._locate()
+            if (place.area, place.scale, place.edge) != (
+                    self._place.area, self._place.scale, self._place.edge):
+                # The old clipping region is no longer safe after a display change.
+                self.hide(animate=False)
+                return
+            if theme_for(self.get_setting("panel_color")) != self._theme:
+                self._render(self._view)
+                changed = False
+        if not self._closing:
+            self.refresh(rows=changed)
+        self._timer = self.root.after(self.REFRESH_MS, self._tick)
 
     def _schedule_focus_check(self):
         """After focus leaves, check shortly whether another window took over."""
+        if self.window is None or self._closing:
+            return
         if self._focus_check is not None:
             self.root.after_cancel(self._focus_check)
         self._focus_check = self.root.after(50, self._run_focus_check)
@@ -944,13 +1266,33 @@ class Flyout:
             self._had_focus = True
             return True
 
-        # Only close after having had focus: if Windows refused to give the
-        # flyout focus, closing now would make it vanish right after opening.
-        if self._had_focus:
+        # Tk also emits FocusOut when focus moves from the toplevel to
+        # its own canvas. If foreground activation was denied, only dismiss
+        # once focus has actually left the panel.
+        focus = self.root.focus_get()
+        local = (self.window, self._canvas)
+        if self._dropdown:
+            local += (self._dropdown.window, self._dropdown.canvas)
+        if self._had_focus or focus not in local:
+            self._dismissed = time.monotonic()
             self.hide()
             return False
 
         return True
+
+    def _navigate(self, event):
+        if self._closing or not self._targets or self._dropdown:
+            return "break"
+        if event.keysym in ("Return", "space"):
+            if self._hovered is not None and self._frame is None:
+                self._targets[self._hovered].click()
+        else:
+            reverse = event.keysym == "Up" or (event.keysym == "Tab" and event.state & 1)
+            index = self._hovered
+            if index is None:
+                index = 0 if reverse else -1
+            self._set_hover((index + (-1 if reverse else 1)) % len(self._targets))
+        return "break"
 
     # ---------- Mouse ----------
 
@@ -981,7 +1323,7 @@ class Flyout:
         if self._hovered is not None:
             self._show_state(self._hovered, 0)
         if index is not None:
-            self._show_state(index, 1)
+            self._show_state(index, 2 if index == self._pressed else 1)
         self._hovered = index
 
     def _hover_under_pointer(self):
@@ -1011,7 +1353,7 @@ class Flyout:
         if pressed is None or self.window is None:
             return
 
-        self._show_state(pressed, 1)
+        self._show_state(pressed, 1 if self._hovered == pressed else 0)
         if self._target_at(event.x, event.y) != pressed:
             self._set_hover(self._target_at(event.x, event.y))
             return  # Released outside: cancel, like a normal button
@@ -1044,11 +1386,11 @@ class _Dropdown:
 
         # Right edge on the row's, the chosen option over the row, inside the work area
         index = next((i for i, (value, _) in enumerate(options) if value == chosen), 0)
-        _cursor, _monitor, work = flyout._anchor
+        area = flyout._place.area
         margin = px(Flyout.SCREEN_MARGIN)
         x = row[2] - width
         y = row[1] - padding - index * row_height
-        y = min(max(y, work.top + margin), work.bottom - height - margin)
+        y = min(max(y, area[1] + margin), area[3] - height - margin)
 
         window = self.window = tk.Toplevel(flyout.window)
         window.withdraw()
@@ -1084,18 +1426,35 @@ class _Dropdown:
         canvas.bind("<ButtonPress-1>", self._on_press)
         canvas.bind("<ButtonRelease-1>", self._on_release)
         window.bind("<Escape>", lambda e: flyout._close_dropdown())
+        self._selected = index
+        for key in ("Up", "Down", "Return", "space"):
+            window.bind(f"<{key}>", self._navigate)
         window.bind("<FocusOut>", lambda e: flyout._schedule_focus_check())
 
         window.geometry(f"{width}x{height}+{x}+{y}")
         window.update_idletasks()
         self.hwnd = int(window.wm_frame(), 16)
-        _style_window(self.hwnd, theme.border)
+        shadow.cut_corners(self.hwnd, width, height, flyout._scale)
         window.deiconify()
         user32.SetForegroundWindow(self.hwnd)
         canvas.focus_force()
+        self._shadow = shadow.Shadow()
+        self._shadow.draw((x, y, width, height), flyout._scale, theme.background, theme.border,
+                          theme.shadow)
+        self._shadow.show(area, self.hwnd)
 
     def close(self):
+        self._shadow.close()
         self.window.destroy()
+
+    def _navigate(self, event):
+        if event.keysym in ("Return", "space"):
+            self.on_choose(self._rows[self._selected][3])
+        else:
+            delta = -1 if event.keysym == "Up" else 1
+            self._selected = (self._selected + delta) % len(self._rows)
+            self._highlight(self._selected)
+        return "break"
 
     def _row_at(self, x, y):
         if 0 <= x < self.width:

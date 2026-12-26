@@ -2,7 +2,7 @@
 #
 # PyInstaller build settings for TFR-Wizard.exe. Run it through build.ps1.
 # It is the release download: opened, it sets TFR up, and setup copies it into
-# the Startup folder as TFR.exe, where the same file runs as the tray app.
+# the user's Programs directory as TFR.exe, where it runs as the tray app.
 # Everything about what goes into the .exe is decided here.
 
 import re
