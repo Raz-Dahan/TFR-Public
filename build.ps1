@@ -99,8 +99,6 @@ if ($SigningThumbprint) {
 } else {
     Write-Warning "Unsigned build. Supply -SigningThumbprint to sign a release."
 }
-$hash = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
-Set-Content -LiteralPath "$exePath.sha256" -Value "$hash  TFR-Wizard.exe" -Encoding ascii
 
 $sizeMB = [math]::Round((Get-Item $exePath).Length / 1MB, 1)
 $seconds = [math]::Round($timer.Elapsed.TotalSeconds)

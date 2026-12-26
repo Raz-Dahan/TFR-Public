@@ -58,7 +58,7 @@ Once started, TFR keeps running in the background until you choose **Exit** from
 
 Automatic startup uses a [Windows Startup shortcut](https://support.microsoft.com/en-us/windows/experience/startup-boot/configure-startup-applications-in-windows) (`shell:startup\TFR.lnk`). You can change the choice in **Run setup again**. If Windows blocks shortcut creation, TFR can still run manually from Start or its installation folder. Check **Settings > Apps > Startup** if Windows has disabled the entry.
 
-[SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) may warn about a new or unsigned download. Check the release source and compare `Get-FileHash .\TFR-Wizard.exe -Algorithm SHA256` with the published checksum when available. If Defender quarantines a file, keep protection enabled and report the detection name, file hash and version to the maintainer. Maintainers can [submit a suspected false positive to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission).
+[SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) may warn about a new or unsigned download. Download TFR from the official [Releases page](https://github.com/Raz-Dahan/TFR-Public/releases). If Defender quarantines a file, keep protection enabled and report the detection name, file hash and version to the maintainer. Maintainers can [submit a suspected false positive to Microsoft](https://www.microsoft.com/en-us/wdsi/filesubmission).
 
 ### Update
 
@@ -259,7 +259,7 @@ The script:
 
 Open `dist\TFR-Wizard.exe` to install it or update the installed TFR. It is the same program as the installed TFR: outside the installation directory it opens setup. The installed `TFR.exe` runs the tray app. Either one takes `--setup` or `--uninstall`.
 
-The build also writes `dist\TFR-Wizard.exe.sha256`. For a signed release, run `.\build.ps1 -SigningThumbprint <thumbprint>` with a trusted code signing certificate in the current user's Personal store. The build verifies the timestamped signature before writing the checksum. Without the parameter the build is unsigned.
+For a signed release, run `.\build.ps1 -SigningThumbprint <thumbprint>` with a trusted code signing certificate in the current user's Personal store. The build verifies the timestamped signature. Without the parameter the build is unsigned.
 
 Run `python -m unittest discover -s tests` on a Windows desktop to check the UI, tray, settings, Bluetooth and installer.
 
