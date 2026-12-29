@@ -90,6 +90,7 @@ user32.FindWindowExW.argtypes = (
     wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
 user32.FindWindowExW.restype = wintypes.HWND
 user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
 user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
 user32.MonitorFromPoint.argtypes = (wintypes.POINT, wintypes.DWORD)
 user32.MonitorFromPoint.restype = wintypes.HMONITOR
@@ -164,6 +165,26 @@ def taskbar_position():
     if not shell32.SHAppBarMessage(ABM_GETTASKBARPOS, ctypes.byref(data)):
         return None
     return data.uEdge, _as_tuple(data.rc)
+
+
+def cursor_position():
+    """Capture the tray click before dispatching to the UI thread."""
+    point = wintypes.POINT()
+    if user32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _tray_on_left(area):
+    """Prefer the actual notification area, then Explorer's window layout."""
+    bar = user32.FindWindowExW(None, None, "Shell_TrayWnd", None)
+    if not bar:
+        return False
+    tray = user32.FindWindowExW(bar, None, "TrayNotifyWnd", None)
+    rect = wintypes.RECT()
+    if tray and user32.GetWindowRect(tray, ctypes.byref(rect)) and rect.left < rect.right:
+        return rect.left + rect.right < area[0] + area[2]
+    return bool(user32.GetWindowLongW(bar, -20) & 0x00400000)  # GWL_EXSTYLE, WS_EX_LAYOUTRTL
 
 
 def notify_icon_rect(hwnd, uid=0):
@@ -497,7 +518,7 @@ class Flyout:
     def view(self):
         return self._view
 
-    def toggle(self, clicked=None):
+    def toggle(self, clicked=None, point=None):
         # A tray click can deactivate us before its button-up arrives.
         if clicked is not None and clicked - self._dismissed < 0.15:
             return
@@ -508,16 +529,16 @@ class Flyout:
         elif self.is_open:
             self.hide()
         else:
-            self.show()
+            self.show(point=point)
 
     # ---------- Open / close ----------
 
-    def show(self, view="main"):
+    def show(self, view="main", point=None):
         if self.window is not None:
             return
 
         try:
-            self._open(view)
+            self._open(view, point)
         except Exception:
             log.exception("Could not open the flyout")
             self.hide(animate=False)
@@ -691,10 +712,12 @@ class Flyout:
         """Called by the tray thread. Leave all Tk and display work to the UI."""
         self._environment += 1
 
-    def _open(self, view):
+    def _open(self, view, point=None):
         self._located = self._environment
         self._next_check = time.monotonic() + 30
         self._place = self._locate()
+        if point is not None:
+            self._place = self._anchor_click(self._place, point)
         self._scale = self._place.scale
         px = self._px
 
@@ -1098,6 +1121,20 @@ class Flyout:
                 (x0, top, x1, top + size), lambda color=color: self._choose(key, color),
                 item, images))
 
+    @staticmethod
+    def _anchor_click(place, point):
+        # Explorer can report mirrored coordinates on RTL taskbars. Keep
+        # accurate icon centers, but trust a click on the bar over a stale rect.
+        left, top, right, bottom = place.area
+        x, y = point
+        if not (left <= x < right and (
+                (place.edge == ABE_BOTTOM and y >= bottom) or
+                (place.edge == ABE_TOP and y < top))):
+            return place
+        if place.icon and abs(place.icon[0] - x) <= 24 * place.scale:
+            return place
+        return dataclasses.replace(place, icon=point)
+
     def _position(self, width, height):
         """A margin away from the taskbar, centered over the TFR icon, and kept
         a margin inside the screen. Without the icon on the taskbar: in the
@@ -1108,7 +1145,10 @@ class Flyout:
         edge, icon = self._place.edge, self._place.icon
 
         if edge in (ABE_BOTTOM, ABE_TOP):
-            x = icon[0] - width // 2 if icon else right - margin - width
+            if icon:
+                x = icon[0] - width // 2
+            else:
+                x = left + margin if _tray_on_left(self._place.area) else right - margin - width
             y = top + gap if edge == ABE_TOP else bottom - gap - height
         else:
             x = left + gap if edge == ABE_LEFT else right - gap - width

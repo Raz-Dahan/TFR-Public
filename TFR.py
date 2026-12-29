@@ -32,7 +32,7 @@ import wmc
 from flyout import Row
 
 
-__version__ = "1.7.0"
+__version__ = "1.7.1"
 
 log = logging.getLogger("TFR")
 
@@ -469,7 +469,8 @@ class TrayApp:
 
     def _on_left_click(self, icon, _item):
         clicked = time.monotonic()
-        self.call_in_ui(lambda: self.flyout.toggle(clicked))
+        point = flyout.cursor_position()
+        self.call_in_ui(lambda: self.flyout.toggle(clicked, point))
 
     def environment_changed(self):
         # Changes a revision counter only. No Tk calls on the tray thread.

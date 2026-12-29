@@ -56,6 +56,35 @@ class FlyoutTests(unittest.TestCase):
                 self.assertFalse(panel.is_open)
                 self.assertIsNone(panel._timer)
 
+    @patch("shadow.animations_enabled", return_value=False)
+    def test_left_tray_click_with_mirrored_or_missing_rect(self, _):
+        panel = self.panel
+        for icon in ((1720, 1050), None, (203, 1050)):
+            panel._locate = lambda: flyout._Place(
+                flyout.ABE_BOTTOM, (0, 0, 1920, 1032), 1, icon)
+            panel.toggle(point=(200, 1052))
+            x, _, width, _ = panel._rect
+            self.assertEqual(x + width // 2, 203 if icon == (203, 1050) else 200)
+            panel.hide()
+
+    @patch("flyout.user32.FindWindowExW", return_value=1)
+    @patch("flyout.user32.GetWindowRect")
+    def test_hidden_icon_uses_notification_corner(self, get_rect, _):
+        panel = self.panel
+        panel._place = flyout._Place(flyout.ABE_BOTTOM, (-1920, 0, 0, 1032), 1, None)
+        panel._scale = 1
+        for left, expected in ((-1920, -1908), (-320, -236)):
+            def read_rect(hwnd, rect):
+                rect._obj.left, rect._obj.right = left, left + 320
+                return True
+            get_rect.side_effect = read_rect
+            self.assertEqual(panel._position(224, 180)[0], expected)
+
+    @patch("flyout.user32.FindWindowExW", side_effect=[1, None])
+    @patch("flyout.user32.GetWindowLongW", return_value=0x00400000)
+    def test_rtl_without_notification_window(self, *_):
+        self.assertTrue(flyout._tray_on_left((0, 0, 1920, 1032)))
+
     def test_auto_hidden_icon_and_negative_coordinates(self):
         panel = self.panel
         screen = (-2880, 0, 0, 1800)
