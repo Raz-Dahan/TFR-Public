@@ -5,6 +5,8 @@ import json
 import os
 import tempfile
 import threading
+import time
+import tkinter as tk
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -127,7 +129,8 @@ class BluetoothTests(unittest.TestCase):
         self.assertEqual(api.call_count, 3)
         self.service.close()
         self.service.close()
-        self.assertEqual(power.return_value.close.call_count, 3)
+        power.assert_called_once()
+        power.return_value.close.assert_called_once()
 
     @patch("bluetooth._PowerNotification")
     def test_repeated_sleep_wake(self, power):
@@ -145,8 +148,8 @@ class BluetoothTests(unittest.TestCase):
             self.service._post(session, self.fail, "late callback")
             self.assertEqual(len(self.service._session.pending), 1)
         self.service.close()
-        self.assertEqual(power.call_count, 51)
-        self.assertEqual(power.return_value.close.call_count, 51)
+        power.assert_called_once()
+        power.return_value.close.assert_called_once()
         self.assertFalse(self.jobs)
 
     def test_connection_cancels_shutdown(self):
@@ -171,6 +174,100 @@ class BluetoothTests(unittest.TestCase):
             callback()
         self.assertEqual(list(self.jobs.values()), [1200000])
         self.service._rt.Radio.request_access_async.assert_not_called()
+
+
+class FakePowerNotification:
+    """Like Windows: callbacks come on other threads, and close() waits for
+    the ones still running (here for a limited time, to fail instead of hang)."""
+
+    created = []
+
+    def __init__(self, on_sleep, on_wake):
+        self.on_sleep, self.on_wake = on_sleep, on_wake
+        self.running = []
+        self.closed = self.stuck = False
+        self.created.append(self)
+
+    def fire(self, callback):
+        thread = threading.Thread(target=callback, daemon=True)
+        self.running.append(thread)
+        thread.start()
+
+    def close(self):
+        self.closed = True
+        for thread in self.running:
+            thread.join(timeout=1)
+            self.stuck = self.stuck or thread.is_alive()
+
+
+class PowerDeadlockTests(unittest.TestCase):
+    """Windows' unregister call waits for running callbacks, so a callback must
+    never wait for the tkinter thread. This froze TFR 1.7.0 after a wake."""
+
+    def setUp(self):
+        FakePowerNotification.created = []
+        patcher = patch("bluetooth._PowerNotification", FakePowerNotification)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.root = tk.Tk()
+        self.addCleanup(self.root.destroy)
+        self.root.withdraw()
+        # From another thread, after() waits until the tkinter thread is free
+        self.service = bt.AutoOff(self.root, lambda func: self.root.after(0, func))
+        self.service._rt = Mock()
+        self.errors = []
+        self.root.report_callback_exception = lambda *error: self.errors.append(error)
+
+    def run_ui(self, action):
+        self.root.after(0, action)
+        self.root.after(1500, self.root.quit)
+        self.root.mainloop()
+        self.assertFalse(self.errors)
+        self.assertFalse([power for power in FakePowerNotification.created if power.stuck])
+
+    def test_event_during_wake(self):
+        handled = []
+        on_sleep, on_wake = self.service._on_sleep, self.service._on_wake
+
+        def slow_wake(session):
+            handled.append("wake")
+            if len(handled) == 1:   # Windows reports more while this wake is handled
+                power = FakePowerNotification.created[-1]
+                power.fire(power.on_sleep)
+                time.sleep(0.1)
+                power.fire(power.on_wake)
+                time.sleep(0.1)
+            on_wake(session)
+
+        def sleep(session):
+            handled.append("sleep")
+            on_sleep(session)
+
+        self.service._on_wake, self.service._on_sleep = slow_wake, sleep
+
+        def start():
+            self.service.configure(True, 20)
+            power = FakePowerNotification.created[0]
+            power.fire(power.on_wake)
+
+        self.run_ui(start)
+        self.assertEqual(handled, ["wake", "sleep", "wake"])
+        self.assertFalse(self.service._session.asleep)
+        self.assertEqual(len(FakePowerNotification.created), 1)
+        self.service.close()
+        self.assertTrue(FakePowerNotification.created[0].closed)
+
+    def test_event_while_turning_off(self):
+        def start():
+            self.service.configure(True, 20)
+            power = FakePowerNotification.created[0]
+            power.fire(power.on_wake)
+            time.sleep(0.1)
+            self.service.configure(False, 20)
+
+        self.run_ui(start)
+        self.assertTrue(FakePowerNotification.created[0].closed)
+        self.assertIsNone(self.service._session)
 
 
 class LifecycleTests(unittest.TestCase):

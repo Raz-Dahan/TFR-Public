@@ -11,9 +11,10 @@ Event-driven, inside TFR's own process:
   turns Bluetooth on.
 - Sleep and hibernation cancel the countdown; after waking it starts over.
 
-No polling, no scanning, and no thread of TFR's own: Windows calls back on its
-thread pool, and each callback is handed to the tkinter thread, where all the
-state lives. Never wait for a Windows call on the tkinter thread (.get() or
+No polling, no scanning, and no lasting thread of TFR's own: Windows calls back
+on its thread pool, and each callback is handed to the tkinter thread, where all
+the state lives. (Only sleep and wake pass through a short-lived thread: see
+_PowerNotification.) Never wait for a Windows call on the tkinter thread (.get() or
 .wait() of an async call): Tk makes it a single-threaded COM apartment, where
 Windows refuses that. Every call here reports back through a callback instead. The Windows Runtime packages (pywinrt) are loaded only once the
 feature is on. Whenever the connection state is not known for sure,
@@ -23,6 +24,8 @@ Bluetooth is left on.
 import ctypes
 import functools
 import logging
+import queue
+import threading
 import time
 import types
 from ctypes import wintypes
@@ -150,7 +153,9 @@ class _SubscribeParameters(ctypes.Structure):   # DEVICE_NOTIFY_SUBSCRIBE_PARAME
 class _PowerNotification:
     """Calls on_sleep() / on_wake() when the computer sleeps or hibernates / wakes.
 
-    Windows calls them on its own thread. No window or thread is needed.
+    Windows calls them on its own thread, and close() waits for calls still
+    running. So they must return at once and never wait for the thread that
+    calls close(), or both wait forever.
     """
 
     def __init__(self, on_sleep, on_wake):
@@ -204,7 +209,6 @@ class _Session:
         self.watcher_failed = False
         self.devices = {}               # Device id -> connected (True, False or None: unknown)
         self.devices_known = False      # The watcher has listed every paired device
-        self.power = None
         self.switching_off = False      # Waiting for Windows to turn Bluetooth off
         self.denied = False             # Windows refused to let TFR switch Bluetooth
         self.pending = {}               # Async Windows calls in progress, kept alive
@@ -232,6 +236,8 @@ class AutoOff:
         self._failures = 0
         self._rt = None             # Windows Runtime classes, once loaded
         self._session = None        # Set while the feature is on
+        self._power = None          # Sleep and wake reports, kept through every restart
+        self._power_events = queue.SimpleQueue()
         self._countdown = None      # Set while counting down (and during the last checks)
 
     # ---------- Settings ----------
@@ -248,6 +254,7 @@ class AutoOff:
                 self._start()
             elif not enabled and self._session is not None:
                 self._stop("turned off in the settings")
+                self._close_power()
                 log.info("Bluetooth Auto-Off turned off")
             elif enabled and timeout_changed:
                 log.info("Bluetooth Auto-Off: idle time changed to %g min", timeout_minutes)
@@ -262,6 +269,7 @@ class AutoOff:
                 self._stop("TFR is closing")
             except Exception:
                 log.exception("Bluetooth Auto-Off: could not clean up")
+        self._close_power()
 
     # ---------- Start / stop ----------
 
@@ -299,13 +307,13 @@ class AutoOff:
         session = self._session = _Session()
         log.info("Bluetooth Auto-Off turned on (%g min)", self.timeout_minutes)
 
-        try:
-            session.power = _PowerNotification(
-                lambda: self._post(session, self._on_sleep, session),
-                lambda: self._post(session, self._on_wake, session))
-        except OSError as e:
-            # A countdown that ends late after sleep still starts over (LATE_LIMIT_S)
-            log.warning("Bluetooth Auto-Off: sleep and wake will not be noticed: %s", e)
+        if self._power is None:
+            try:
+                self._power = _PowerNotification(
+                    lambda: self._power_event("sleep"), lambda: self._power_event("wake"))
+            except OSError as e:
+                # A countdown that ends late after sleep still starts over (LATE_LIMIT_S)
+                log.warning("Bluetooth Auto-Off: sleep and wake will not be noticed: %s", e)
 
         self._when_done(session, self._rt.Radio.get_radios_async,
                         lambda radios, error: self._on_radios(session, radios, error))
@@ -316,8 +324,6 @@ class AutoOff:
         if self._countdown is not None:
             self._cancel_countdown(reason)
 
-        if session.power is not None:
-            session.power.close()
         self._stop_watcher(session)
         if session.radio_token is not None:
             try:
@@ -325,7 +331,7 @@ class AutoOff:
             except (OSError, RuntimeError):
                 log.warning("Bluetooth Auto-Off: could not unsubscribe from the radio",
                             exc_info=True)
-        session.radio = session.radio_token = session.power = None
+        session.radio = session.radio_token = None
         for operation in list(session.pending.values()):
             try:
                 operation.cancel()
@@ -501,6 +507,29 @@ class AutoOff:
         self._evaluate()
 
     # ---------- Sleep and wake ----------
+
+    def _power_event(self, event):
+        """From Windows' thread: hand the event over without waiting for the
+        tkinter thread. call_in_ui() waits for it, so another thread does that."""
+        self._power_events.put(event)
+        threading.Thread(target=self.call_in_ui, args=(self._handle_power_events,),
+                         name="power-event", daemon=True).start()
+
+    def _handle_power_events(self):
+        # The queue keeps Windows' order, whichever thread gets here first
+        while True:
+            try:
+                event = self._power_events.get_nowait()
+            except queue.Empty:
+                return
+            session = self._session
+            if session is not None:
+                _guarded(self._on_sleep if event == "sleep" else self._on_wake, session)
+
+    def _close_power(self):
+        power, self._power = self._power, None
+        if power is not None:
+            power.close()
 
     def _on_sleep(self, session):
         session.asleep = True
