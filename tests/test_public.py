@@ -1,14 +1,16 @@
 """Public setup and migration tests. Never write to the real Startup folder."""
 
+import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import TFR
 import app_identity
 import installer
+import pdf_rotate
 import wizard
 
 
@@ -85,6 +87,60 @@ class PublicTests(unittest.TestCase):
                                        str(installer.INSTALLED_EXE), app_identity.APP_ID)
         self.assertTrue(setup.startup_warning)
         self.assertTrue(installer.INSTALLED_EXE.is_file())
+
+    def test_install_pdfcraft(self):
+        content = b"installer"
+        digest = hashlib.sha256(content).hexdigest()
+        found = []
+
+        def curl(*args, timeout):
+            Path(args[args.index("--output") + 1]).write_bytes(content)
+
+        def msiexec(command, **options):
+            self.assertTrue(Path(command[2]).is_file())
+            self.assertIn("MSIINSTALLPERUSER=1", command)
+            if code == 0:
+                found.append("pdfcraft-cli.exe")
+            return Mock(returncode=code)
+
+        with patch.object(pdf_rotate, "find_cli", side_effect=lambda: found and found[0]), \
+                patch.object(installer, "_curl", side_effect=curl) as download, \
+                patch("installer.subprocess.run", side_effect=msiexec) as run:
+            code = 0
+            with self.assertRaisesRegex(installer.InstallError, "did not match"):
+                installer.install_pdfcraft()
+            run.assert_not_called()     # A changed file is never run
+            with patch.object(installer, "PDFCRAFT_SHA256", {"x64": digest, "arm64": digest}):
+                for code, message in ((1618, "another program"), (1603, "Could not install")):
+                    with self.assertRaisesRegex(installer.InstallError, message):
+                        installer.install_pdfcraft()
+                code = 0
+                installer.install_pdfcraft()
+                download.reset_mock()
+                installer.install_pdfcraft()    # Already there: nothing to do
+                download.assert_not_called()
+
+    def test_wizard_installs_pdfcraft(self):
+        setup = wizard.Wizard("setup", TFR.DEFAULT_CONFIG, False, None, self.base, "1")
+        setup.features = {"rotate_pdf": True}
+        setup.wmc_download = False
+        label = "Download and install PdfCraft"
+        with patch.object(installer, "tfr_is_running", return_value=False):
+            for wanted, present, expected in ((True, False, True), (True, True, False),
+                                              (False, False, False)):
+                setup.features["rotate_pdf"], setup.pdfcraft = wanted, present
+                labels = [step.label for step in setup._install_steps(save=True)]
+                self.assertEqual(label in labels, expected)
+                if expected:
+                    self.assertLess(labels.index(label), labels.index("Save your choices"))
+
+    def test_old_settings_leave_out_rotate_pdf(self):
+        path = self.base / "config.json"
+        path.write_text(json.dumps({"features": {"glidex": True}}))
+        config = TFR.load_config(path)
+        self.assertIn("glidex", config["included"])
+        self.assertNotIn("rotate_pdf", config["included"])
+        self.assertFalse(config["features"]["rotate_pdf"])
 
     def test_excluded_features_stay_off(self):
         path = self.base / "config.json"

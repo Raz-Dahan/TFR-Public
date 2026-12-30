@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import winreg
@@ -23,6 +24,7 @@ from pathlib import Path
 import psutil
 
 import app_identity
+import pdf_rotate
 import wmc
 
 
@@ -69,6 +71,19 @@ UTORRENT_PAGE = "https://www.utorrent.com/downloads/win/"
 WMC_RELEASES_PAGE = "https://github.com/IgorMundstein/WinMemoryCleaner/releases"
 WMC_LATEST_API = "https://api.github.com/repos/IgorMundstein/WinMemoryCleaner/releases/latest"
 WMC_DOWNLOADS = "https://github.com/IgorMundstein/WinMemoryCleaner/releases/download/"
+
+# The PdfCraft that setup installs for Rotate PDF: the version TFR was tested with, since
+# its command line may change. Each Windows installer with the SHA-256 its release lists.
+PDFCRAFT_VERSION = "0.23.2"
+PDFCRAFT_RELEASE = f"https://github.com/storytold/pdfcraft/releases/tag/v{PDFCRAFT_VERSION}"
+PDFCRAFT_DOWNLOADS = (
+    f"https://github.com/storytold/pdfcraft/releases/download/v{PDFCRAFT_VERSION}/")
+PDFCRAFT_SHA256 = {
+    "x64": "3cef8bbf778e67c9f923d23ab8d63ca394c1fc2314bdb51a83d9248154b62512",
+    "arm64": "dca09a0b0ca78c82acdc255d02cc3bace404f39f4f006c96829cb8b174e5b37e",
+}
+PDFCRAFT_SIZE = "about 125 MB"
+MSIEXEC = _folder("SystemRoot") / r"System32\msiexec.exe"
 
 
 # =========================
@@ -454,6 +469,58 @@ def _download_wmc(dest):
     os.replace(partial, dest)
     log.info("Downloaded WinMemoryCleaner %s to %s", release.get("tag_name"), dest)
     return str(dest)
+
+
+# =========================
+# Install PdfCraft
+# =========================
+
+def install_pdfcraft():
+    """Download PdfCraft and install it for this account, which needs no admin rights.
+
+    Does nothing when PdfCraft is already installed, for this account or for everyone.
+    """
+    if pdf_rotate.find_cli():
+        return
+    try:
+        _install_pdfcraft()
+    except InstallError as e:
+        e.details = (f"{e.details}\n\n" if e.details else "") + (
+            f"PdfCraft can also be installed from {PDFCRAFT_RELEASE}. Then try again.")
+        raise
+
+
+def _install_pdfcraft():
+    machine = _read_registry(
+        winreg.HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "PROCESSOR_ARCHITECTURE")
+    arch = "arm64" if machine == "ARM64" else "x64"
+    name = f"pdfcraft-{PDFCRAFT_VERSION}-windows-{arch}.msi"
+
+    with tempfile.TemporaryDirectory(prefix="TFR-", ignore_cleanup_errors=True) as folder:
+        package = Path(folder) / name
+        _curl("--output", str(package), PDFCRAFT_DOWNLOADS + name, timeout=1800)
+        actual = hashlib.sha256(package.read_bytes()).hexdigest()
+        if actual != PDFCRAFT_SHA256[arch]:
+            raise InstallError("The downloaded PdfCraft did not match its release",
+                               f"{name}: got sha256:{actual}")
+        try:
+            # Only for this account, without a desktop icon or right-click menu entries
+            result = subprocess.run(
+                [str(MSIEXEC), "/i", str(package), "/qn", "/norestart",
+                 "ALLUSERS=2", "MSIINSTALLPERUSER=1", "INSTALLDESKTOPSHORTCUT=0",
+                 "INSTALLPDFCONTEXTMENU=0", "INSTALLIMAGECONTEXTMENU=0"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise InstallError("Could not install PdfCraft", str(e)) from e
+
+    if result.returncode == 1618:   # ERROR_INSTALL_ALREADY_RUNNING
+        raise InstallError("Windows is installing another program",
+                           "Wait for it to finish, then try again.")
+    if result.returncode not in (0, 1641, 3010) or not pdf_rotate.find_cli():  # 3010: restart later
+        raise InstallError("Could not install PdfCraft",
+                           f"Windows Installer returned code {result.returncode}.")
+    log.info("Installed PdfCraft %s at %s", PDFCRAFT_VERSION, pdf_rotate.find_cli())
 
 
 # =========================

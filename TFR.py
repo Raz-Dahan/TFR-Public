@@ -32,7 +32,7 @@ import wmc
 from flyout import Row
 
 
-__version__ = "1.7.1"
+__version__ = "1.8.0"
 
 log = logging.getLogger("TFR")
 
@@ -46,7 +46,8 @@ CONFIG_PATH = DATA_DIR / "config.json"
 LOG_PATH = DATA_DIR / "TFR.log"
 
 # Features that can be shown or hidden in the flyout and the right-click menu
-FEATURES = ("text_color", "display_scale", "optimize_memory", "glidex", "utorrent")
+FEATURES = ("text_color", "display_scale", "optimize_memory", "rotate_pdf", "glidex",
+            "utorrent")
 HIDDEN_BY_DEFAULT = ("text_color", "utorrent")  # Ticked in the settings when wanted
 # What setup can include. The rest is left out of the flyout's settings as well.
 SETUP_CHOICES = FEATURES + ("bluetooth_auto_off",)
@@ -166,6 +167,9 @@ def load_config(path: Path, create=True) -> dict:
     # Settings from before "included" existed: what they show counts as included
     # (saved with the next change)
     if config["included"] is None:
+        shown = data.get("features")
+        if not isinstance(shown, dict) or "rotate_pdf" not in shown:
+            config["features"]["rotate_pdf"] = False    # Needs PdfCraft, which setup installs
         config["included"] = [feature for feature in FEATURES if config["features"][feature]]
         if config["bluetooth_auto_off"]:
             config["included"].append("bluetooth_auto_off")
@@ -305,6 +309,16 @@ def optimization_message(result):
     return message
 
 
+def pages_text(pages):
+    """E.g. "5 pages · 3 landscape, 2 portrait"."""
+    kinds = [f"{count} {kind}" for count, kind in (
+        (pages.landscape, "landscape"), (pages.portrait, "portrait")) if count]
+    if len(kinds) == 1 and pages.total in (pages.landscape, pages.portrait):
+        kinds = [kinds[0].split()[1]]
+    total = f"{pages.total} {'page' if pages.total == 1 else 'pages'}"
+    return " · ".join([total, *([", ".join(kinds)] if kinds else [])])
+
+
 # =========================
 # Tray app
 # =========================
@@ -331,6 +345,8 @@ class TrayApp:
         self._stop = threading.Event()
         self._scale_lock = threading.Lock()
         self._optimize_lock = threading.Lock()
+        self._pdf_lock = threading.Lock()
+        self._rotate_dialog = None
         self._ui_running = False
         self._features = self._define_features()
 
@@ -361,6 +377,7 @@ class TrayApp:
                     self.toggle_display_scale, value=self._display_scale_text),
             feature("optimize_memory", 0xEA99, "Optimize memory", "Optimize Memory",
                     self.optimize_memory, extra=(("Open WMC", self.open_win_memory_cleaner),)),
+            feature("rotate_pdf", 0xE7AD, "Rotate PDF", "Rotate PDF", self.rotate_pdf),
             feature("glidex", 0xEBC6, "GlideX", "Open GlideX", self.open_glidex),
             feature("utorrent", 0xE896, "uTorrent", "Open uTorrent", self.open_utorrent,
                     button=(chr(0xE8B7), self.open_utorrent_folder)),
@@ -438,6 +455,8 @@ class TrayApp:
                 except Exception:
                     log.exception("Could not remove the tray icon")
             self.flyout.hide(animate=False)
+            if self._rotate_dialog is not None:
+                self._rotate_dialog.close()
             self.bluetooth.close()
             tray_thread.join(timeout=3)  # Let the tray icon remove itself
             self.root.destroy()
@@ -533,9 +552,12 @@ class TrayApp:
     # ---------- Menu: toggle Windows display scale ----------
 
     def _start_action(self, name, lock, action):
-        """Reserve the action before creating its worker, even on rapid clicks."""
+        """Reserve the action before creating its worker, even on rapid clicks.
+
+        Returns whether it started.
+        """
         if self._stop.is_set() or not lock.acquire(blocking=False):
-            return
+            return False
 
         def run():
             try:
@@ -553,6 +575,8 @@ class TrayApp:
             lock.release()
             log.exception("Could not start %s", name)
             self.notify(f"Could not start {name}")
+            return False
+        return True
 
     def toggle_display_scale(self, icon, _item):
         self._start_action("display-scale", self._scale_lock, self._change_display_scale)
@@ -594,6 +618,74 @@ class TrayApp:
                 return
             self.icon.refresh()
             self.notify(optimization_message(result), title="Windows Memory Cleaner")
+
+    # ---------- Menu: rotate the PDF selected in File Explorer ----------
+
+    def rotate_pdf(self, icon, _item):
+        self._start_action("rotate-pdf", self._pdf_lock, self._ask_rotation)
+
+    def _ask_rotation(self):
+        """Find the selected PDFs and count their pages, then open the question."""
+        import explorer
+        import pdf_rotate
+
+        paths = explorer.selected_files(".pdf")
+        if not paths:
+            self.notify("Select a PDF in File Explorer first", title="Rotate PDF")
+            return
+        try:
+            pages = sum(map(pdf_rotate.count_pages, paths), pdf_rotate.Pages())
+        except pdf_rotate.PdfError as e:
+            self.report_error(str(e), e.details)
+            return
+        self.call_in_ui(lambda: self._show_rotate_dialog(paths, pages))
+
+    def _show_rotate_dialog(self, paths, pages):
+        import rotate_dialog
+
+        if self._rotate_dialog is not None:
+            self._rotate_dialog.close()
+        name = os.path.basename(paths[0]) if len(paths) == 1 else f"{len(paths)} PDF files"
+        dialog = self._rotate_dialog = rotate_dialog.RotateDialog(
+            self.root, flyout.theme_for(self.get_setting("panel_color")), name,
+            pages_text(pages), pages.suggested,
+            lambda wanted: self._start_action(
+                "rotate-pdf", self._pdf_lock, lambda: self._rotate(paths, wanted, dialog)))
+
+    def _rotate(self, paths, wanted, dialog):
+        """Turn the pages, then tell the dialog how it went."""
+        import pdf_rotate
+
+        turned = 0
+        failed = []
+        for path in paths:
+            try:
+                count = pdf_rotate.rotate(path, wanted)
+            except pdf_rotate.PdfError as e:
+                log.error("%s\n%s", e, e.details)
+                failed.append(str(e))
+            except Exception:   # The dialog waits for an answer in any case
+                log.exception("Rotating %s failed", path)
+                failed.append(f"Could not rotate {os.path.basename(path)}")
+            else:
+                turned += count
+                log.info("Rotated %d pages to %s in %s", count, wanted, path)
+
+        if failed:
+            more = f" (and {len(failed) - 1} more)" if len(failed) > 1 else ""
+            text = failed[0] + more
+        elif turned:
+            text = f"{turned} {'page' if turned == 1 else 'pages'} turned to {wanted}"
+        else:
+            text = f"All pages are already {wanted}"
+
+        def show():
+            if dialog.is_open:
+                dialog.finish(not failed, text)
+            elif failed:    # Closed meanwhile: a failure is still never silent
+                self.notify(text, title="Rotate PDF")
+
+        self.call_in_ui(show)
 
     # ---------- Menu: open WinMemoryCleaner ----------
 

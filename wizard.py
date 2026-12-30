@@ -32,6 +32,7 @@ import bluetooth
 import display_scale
 import flyout
 import installer
+import pdf_rotate
 import wmc
 from flyout import CHECK, duration_label, rounded_rect_image
 
@@ -62,6 +63,7 @@ ERROR_TEXT = {"dark": "#FF99A4", "light": "#C42B1C"}  # Windows 11's error red
 FEATURE_ROWS = (
     ("display_scale", "Display scale", "Switch between two display scales"),
     ("optimize_memory", "Optimize memory", "Free up RAM with WinMemoryCleaner"),
+    ("rotate_pdf", "Rotate PDF", "Turn the PDF selected in File Explorer, with PdfCraft"),
     ("glidex", "GlideX", "Open ASUS GlideX"),
     ("utorrent", "uTorrent", "Open uTorrent"),
     ("text_color", "Text color", "Switch the tray number between white and black"),
@@ -131,7 +133,7 @@ class _Step:
 class Wizard:
     # Sizes in logical pixels (at 100% display scale)
     WIDTH = 460
-    HEIGHT = 540
+    HEIGHT = 600
     SIDE = 32           # Left/right margin of the content
     TOP = 28
     FOOTER = 68         # The button bar at the bottom
@@ -302,6 +304,7 @@ class Wizard:
         self.wmc_path = installer.find_wmc(config["wmc_path"])
         self.wmc_download = self.wmc_path is None
         self.utorrent_path = installer.find_utorrent(config["utorrent_path"])
+        self.pdfcraft = pdf_rotate.find_cli() is not None
 
         # Ticked: what setup included before (first install: the defaults)
         if config["included"] is None:
@@ -327,9 +330,10 @@ class Wizard:
             scales = _default_scales(chosen)
         self.scales = sorted(scales)
 
-        log.info("Setup found: ASUS %s, GlideX %s, displays %s, WinMemoryCleaner %s, uTorrent %s",
+        log.info("Setup found: ASUS %s, GlideX %s, displays %s, WinMemoryCleaner %s, uTorrent %s, "
+                 "PdfCraft %s",
                  self.asus, self.glidex, [d.name for d in self.displays],
-                 self.wmc_path, self.utorrent_path)
+                 self.wmc_path, self.utorrent_path, self.pdfcraft)
 
     def _display_by_path(self, path):
         for display in self.displays:
@@ -413,6 +417,8 @@ class Wizard:
                     continue  # GlideX is for ASUS computers
                 if not self.glidex:
                     description, link = "Not installed yet.", ("Get it", installer.GLIDEX_STORE)
+            elif key == "rotate_pdf" and not self.pdfcraft:
+                description = f"Installs PdfCraft, a free program ({installer.PDFCRAFT_SIZE})"
             elif key == "display_scale" and not self.displays:
                 description, enabled = "Windows did not report a display", False
 
@@ -532,7 +538,7 @@ class Wizard:
         for line in lines:
             y = self._summary_line(y, line, glyph=DASH)
 
-        self._note("Programs installed separately, like uTorrent, stay.")
+        self._note("Other programs, like uTorrent and PdfCraft, stay. Remove them in Windows Settings.")
         self._footer(("Uninstall", lambda: self._start_steps("uninstall")),
                      ("Cancel", self._close))
 
@@ -731,6 +737,8 @@ class Wizard:
                 lines.append("Download WinMemoryCleaner")
             else:
                 lines.append(f"Use {self._fit(self.wmc_path, 'body', self._px(330))}")
+        if "rotate_pdf" in included and not self.pdfcraft:
+            lines.append(f"Download and install PdfCraft ({installer.PDFCRAFT_SIZE})")
         if self.features.get("utorrent") and not self.utorrent_path:
             lines.append("Leave out uTorrent (not found)")
         if "bluetooth_auto_off" in included:
@@ -756,6 +764,8 @@ class Wizard:
         steps = []
         if save and self.features.get("optimize_memory") and self.wmc_download:
             steps.append(_Step("Download WinMemoryCleaner", self._download_wmc))
+        if save and self.features.get("rotate_pdf") and not self.pdfcraft:
+            steps.append(_Step("Download and install PdfCraft", installer.install_pdfcraft))
         if save:
             steps.append(_Step("Save your choices", self._save))
         if installer.tfr_is_running():

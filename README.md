@@ -9,6 +9,7 @@ It shows the current RAM usage as a number inside the tray icon.
 - **Text color** - switch the icon text between white and black
 - **Display scale** - switch the Windows display scale between two values chosen in setup; the current scale is shown on the right
 - **Optimize memory** - run a [WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner) optimization directly, without opening it, and show how much memory was freed (see [Optimize memory](#optimize-memory))
+- **Rotate PDF** - turn all pages of the PDF selected in File Explorer to portrait or landscape (see [Rotate PDF](#rotate-pdf))
 - **GlideX** - start ASUS GlideX (installed from the Microsoft Store)
 - **uTorrent** - start uTorrent (or bring up its window if it is already running); the folder icon on the right opens uTorrent's folder
 
@@ -42,6 +43,7 @@ The project runs on **Windows only**.
    - which features TFR includes (GlideX is offered only on ASUS computers, or when it is installed). Only these are in its panel, menu and settings.
    - for **Display scale**: which display, and the two scales to switch between (only the scales Windows offers for that display)
    - for **Optimize memory**: the WinMemoryCleaner on this computer, or download the latest version from its GitHub page (checked against the release after the download)
+   - for **Rotate PDF**: nothing. If PdfCraft is not on this computer, setup downloads it (about 125 MB) and installs it for your account, without admin approval.
    - for **uTorrent**: the uTorrent it found, or a link to its download page and a button to choose `uTorrent.exe`. Its installer offers extra programs to decline, so setup leaves installing it to you.
    - whether to turn on **Bluetooth Auto-Off** (only when the computer has Bluetooth)
 4. Choose **Start TFR when I sign in** if you want automatic startup. It is off on new installs. Click **Install**. Setup installs `%LOCALAPPDATA%\Programs\TFR\TFR.exe` for your account and launches it. **Open TFR** opens the panel.
@@ -62,7 +64,7 @@ Automatic startup uses a [Windows Startup shortcut](https://support.microsoft.co
 
 ### Update
 
-Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces the application and starts the new one. Setup detects older Startup installations and removes the old executable after the new copy starts and the sign-in preference is applied. **Change settings** goes through the setup pages first and saves what you choose there, the same as **Run setup again**.
+Download the new `TFR-Wizard.exe` and open it. Setup shows the installed version and offers **Update**, which keeps your settings, closes the running TFR, replaces the application and starts the new one. Setup detects older Startup installations and removes the old executable after the new copy starts and the sign-in preference is applied. **Change settings** goes through the setup pages first and saves what you choose there, the same as **Run setup again**. That is also how to add a feature that is new in this version, like **Rotate PDF**.
 
 ### Change your choices
 
@@ -78,7 +80,7 @@ In the panel, open **Settings** and click **Uninstall TFR** (or run `TFR-Wizard.
 - the WinMemoryCleaner scheduled task, if there is one (Windows asks for admin approval)
 - WinMemoryCleaner, if setup downloaded it (`%LOCALAPPDATA%\TFR`)
 
-Programs installed separately, like uTorrent, GlideX or a WinMemoryCleaner you saved yourself, stay.
+Other programs, like uTorrent, GlideX, PdfCraft (also when setup installed it) or a WinMemoryCleaner you saved yourself, stay. To remove PdfCraft, use Windows Settings > Apps > Installed apps.
 
 ---
 
@@ -99,6 +101,24 @@ WinMemoryCleaner needs admin rights. To avoid a UAC prompt on every click, TFR r
 ```powershell
 schtasks /Delete /TN "\TFR\WinMemoryCleaner optimize" /F
 ```
+
+## Rotate PDF
+
+Select a PDF in File Explorer (or on the desktop), open TFR and click **Rotate PDF**. A window in the middle of the screen asks for **Portrait** or **Landscape**:
+
+- **Portrait** turns the landscape pages 90° left.
+- **Landscape** turns the portrait pages 90° right.
+- Pages that already are as chosen stay as they are.
+
+The likely choice is already marked: portrait if any page is landscape, otherwise landscape. Press Enter to accept it, the arrow keys to switch, or Esc to cancel. With several PDFs selected, the choice applies to all of them.
+
+The window then shows a gray check mark while the pages turn. It becomes green when the PDF is saved, and the window closes by itself after a moment (or at once with a click, Enter or Esc). If something goes wrong, it shows the reason and stays open until you close it.
+
+The rotation is saved in the PDF itself, without a copy. Only the page angles are added to the file, so the quality does not change, and rotating back undoes it. A PDF that is read-only, locked by another program or protected by a password is left as it was, and TFR says so.
+
+With several File Explorer windows open, TFR takes the selection from the one used last that has a PDF selected. The window shows the file name before anything changes.
+
+> This uses the command line of [PdfCraft](https://getartcraft.com/apps/pdfcraft), a separate free program that is not part of TFR. Setup uses the PdfCraft on this computer, or installs version 0.23.2 from its [releases page](https://github.com/storytold/pdfcraft/releases) (checked after the download), without a desktop icon or right-click menu entries.
 
 ## Bluetooth Auto-Off
 
@@ -131,11 +151,12 @@ Setup writes the file atomically. TFR keeps the previous readable version in `co
     "follow_system": true,
     "text_color": "white",
     "panel_color": "black",
-    "included": ["display_scale", "optimize_memory", "glidex", "bluetooth_auto_off"],
+    "included": ["display_scale", "optimize_memory", "rotate_pdf", "glidex", "bluetooth_auto_off"],
     "features": {
         "text_color": false,
         "display_scale": true,
         "optimize_memory": true,
+        "rotate_pdf": true,
         "glidex": true,
         "utorrent": false
     },
@@ -189,6 +210,7 @@ TFR's notifications show the TFR logo and the name **TFR** at the top. Windows t
 - Windows 10 or 11
 - Python 3.10 or higher (only for running from source or building)
 - [WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner/releases), for **Optimize memory** (setup can download it)
+- [PdfCraft](https://getartcraft.com/apps/pdfcraft), for **Rotate PDF** (setup installs it)
 - ASUS GlideX from the Microsoft Store, for **GlideX**
 - uTorrent, for **uTorrent**
 
@@ -276,10 +298,13 @@ What goes into the `.exe` is set in `TFR.spec`. Modules and data TFR does not us
 | `flyout.py` | The panel that opens on a left click |
 | `shadow.py` | The panel's rounded edge and shadow, and its slide in and out |
 | `wizard.py` | The setup window: install, update, change choices, uninstall |
-| `installer.py` | What setup does: find programs, download WinMemoryCleaner, install and manage the Startup shortcut, close and start TFR |
+| `installer.py` | What setup does: find programs, download WinMemoryCleaner, install PdfCraft, install and manage the Startup shortcut, close and start TFR |
 | `display_scale.py` | Reads and changes the display scale through Windows' display API |
 | `app_identity.py` | TFR's name and logo in notifications (the Start menu shortcut) |
 | `wmc.py` | Optimize memory with WinMemoryCleaner, through the scheduled task |
+| `pdf_rotate.py` | Rotate PDF: finds PdfCraft and turns the pages with it |
+| `rotate_dialog.py` | The window that asks for portrait or landscape and shows the result |
+| `explorer.py` | Which files are selected in File Explorer |
 | `bluetooth.py` | Bluetooth Auto-Off: follows Windows' Bluetooth events and turns the radio off |
 | `requirements.txt` | Pinned Python packages |
 | `requirements-build.txt` | Packages for building (adds PyInstaller) |
@@ -321,4 +346,5 @@ See the [LICENSE](LICENSE) file for details.
 - RAM usage is read using the [psutil](https://github.com/giampaolo/psutil) library.
 - Icon text rendering is handled with [Pillow](https://github.com/python-pillow/Pillow).
 - Bluetooth Auto-Off uses the Windows Runtime APIs through [PyWinRT](https://github.com/pywinrt/pywinrt).
+- Rotate PDF uses [PdfCraft](https://github.com/storytold/pdfcraft) by the ArtCraft Team.
 - Optimize memory runs [WinMemoryCleaner](https://github.com/IgorMundstein/WinMemoryCleaner) by Igor Mundstein.

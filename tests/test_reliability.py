@@ -45,7 +45,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_recover_corruption(self):
         config = settings.load_config(self.path)
-        config["included"] = ["display_scale", "optimize_memory", "glidex"]
+        config["included"] = ["display_scale", "optimize_memory", "rotate_pdf", "glidex"]
         config["bluetooth_auto_off"] = False
         settings.save_config(config, self.path)
         settings.save_config(dict(config, panel_color="white"), self.path)
@@ -279,7 +279,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual([row.key for row in rows], list(settings.FEATURES))
         menu = self.app._build_menu()
         self.assertEqual([item.text for item in menu.items if item.visible],
-                         ["Toggle Display Scale", "Optimize Memory", "Open WMC", "Open GlideX", "Exit"])
+                         ["Toggle Display Scale", "Optimize Memory", "Open WMC", "Rotate PDF", "Open GlideX", "Exit"])
         self.app.config["features"]["optimize_memory"] = False
         self.assertFalse(any(item.visible and item.text == "Open WMC" for item in menu.items))
 
